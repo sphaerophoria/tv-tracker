@@ -49,21 +49,26 @@ const ResolveState = struct {
         return self.complete.isSet(idx);
     }
 
-    fn queueNextJob(self: *ResolveState, parent: *MovieUpdater, idx: usize) !void {
+    fn queueNextJob(self: *ResolveState, parent: *MovieUpdater, idx: usize) void {
         std.debug.assert(self.isComplete(idx));
 
-        const job = self.pop() orelse return;
-        std.log.info("Retrieving movie info for {s}", .{job.title});
-        self.running_jobs[idx] = job;
-        try self.running[idx].initTitlePinned(
-            self.sub_allocs[idx].general(),
-            job.title,
-            parent.spawner,
-            parent.timer_service,
-            parent.rate_limiter,
-            parent.base_id + idx,
-        );
-        self.clearComplete(idx);
+        while (self.pop()) |job| {
+            std.log.info("Retrieving movie info for {s}", .{job.title});
+            self.running_jobs[idx] = job;
+            self.running[idx].initTitlePinned(
+                self.sub_allocs[idx].general(),
+                job.title,
+                parent.spawner,
+                parent.timer_service,
+                parent.rate_limiter,
+                parent.base_id + idx,
+            ) catch |e| {
+                std.log.err("Failed to start fetch for {s}: {t}", .{ job.title, e });
+                continue;
+            };
+            self.clearComplete(idx);
+            return;
+        }
     }
 
     fn isDone(self: *const ResolveState) bool {
@@ -177,7 +182,7 @@ pub fn poll(self: *MovieUpdater, loop: *sphtud.io.Loop, id: usize) !void {
 
             const rs = &self.state.resolve;
             for (0..rs.running.len) |i| {
-                try rs.queueNextJob(self, i);
+                rs.queueNextJob(self, i);
             }
         },
         .resolve => |*rs| {
@@ -204,7 +209,7 @@ pub fn poll(self: *MovieUpdater, loop: *sphtud.io.Loop, id: usize) !void {
             rs.running[idx].deinit();
             try rs.sub_allocs[idx].reset();
             rs.setComplete(idx);
-            try rs.queueNextJob(self, idx);
+            rs.queueNextJob(self, idx);
 
             if (rs.isDone()) {
                 std.log.info("Finished movie DB update", .{});
