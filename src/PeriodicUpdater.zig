@@ -72,9 +72,15 @@ pub fn trigger(self: *PeriodicUpdater) !void {
                 try u.queue.append(gpa, .{ .id = show.id, .remote_id = show.remote_id, .name = show.name });
             }
 
-            for (0..concurrency) |i| {
-                if (u.queue.pop()) |job| {
-                    try self.startFetch(&u, job, i);
+            {
+                var i: usize = 0;
+                while (i < concurrency) {
+                    const job = u.queue.pop() orelse break;
+                    self.startFetch(&u, job, i) catch |e| {
+                        std.log.err("Failed to start fetch for {s}: {t}", .{ job.name, e });
+                        continue;
+                    };
+                    i += 1;
                 }
             }
 
@@ -119,8 +125,12 @@ pub fn poll(self: *PeriodicUpdater, loop: *sphtud.io.Loop, id: usize) !void {
     u.in_flight[idx].deinit();
     u.available.set(idx);
 
-    if (u.queue.pop()) |next| {
-        try self.startFetch(u, next, idx);
+    while (u.queue.pop()) |next| {
+        self.startFetch(u, next, idx) catch |e| {
+            std.log.err("Failed to start fetch for {s}: {t}", .{ next.name, e });
+            continue;
+        };
+        break;
     }
 
     if (u.available.count() == u.in_flight.len) {
