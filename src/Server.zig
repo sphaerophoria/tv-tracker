@@ -326,7 +326,7 @@ pub const Connection = struct {
                 if (extra.* == null) {
                     const url = try server.db.getImageUrl(self.alloc.general(), id) orelse return response_404;
                     const retriever: *ImageCache.Get = try self.alloc.arena().create(ImageCache.Get);
-                    retriever.* = try server.image_cache.get(self.alloc.general(), url, self.base_id);
+                    try retriever.initPinned(server.image_cache, url, self.base_id);
                     extra.* = retriever;
                 }
 

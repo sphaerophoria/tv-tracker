@@ -9,6 +9,7 @@ base_id: usize,
 concurrency: usize,
 timer_service: *sphtud.io.TimerService,
 rate_limiter: *sphtud.util.RateLimiter,
+search_response_buf: [16 * 1024]u8 = undefined,
 state: union(enum) {
     wait_search_res: sphtud.io.LimitedHttpTls,
     wait_movies: WaitMovies,
@@ -60,7 +61,7 @@ pub fn initPinned(self: *@This(), alloc: std.mem.Allocator, query_percent_coded:
     self.rate_limiter = rate_limiter;
     self.state = .{ .wait_search_res = undefined };
     try self.state.wait_search_res.initPinned(
-        alloc,
+        &self.search_response_buf,
         uri,
         .{ .user_agent = util.user_agent },
         tls_spawner,

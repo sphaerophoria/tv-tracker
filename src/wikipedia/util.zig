@@ -4,6 +4,20 @@ const TemplateIterator = @import("TemplateIterator.zig");
 
 pub const user_agent = @import("../user_agent.zig").user_agent;
 
+// Used by SearchMovieResolver.zig, which fetches a raw wikipedia article's
+// wikitext via action=raw. Sized to comfortably fit any real film article's
+// raw wikitext, not just a truncated prefix: real samples topped out well
+// under this for even heavily-edited franchise articles; 1 MiB leaves ample
+// margin for outliers while still being a small, bounded, fixed-size
+// buffer.
+//
+// RemoteMovieResolver.zig fetches the same kind of article but through the
+// JSON-wrapped revisions API (it needs the title that comes back alongside
+// the wikitext there - see that file), so it sizes its own buffer off of
+// this one plus margin for the JSON envelope rather than sharing it
+// directly.
+pub const page_response_buf_size = 1024 * 1024;
+
 pub const ImdbRef = union(enum) {
     wikidata_name: []const u8,
     wikidata_id: []const u8,

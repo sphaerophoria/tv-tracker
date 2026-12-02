@@ -81,12 +81,18 @@ const ApiEpisode = struct {
     }
 };
 
-pub const Search = union(enum) {
-    waiting: struct {
-        fetcher: sphtud.io.SimpleHttpTls,
-        service_id: usize,
+pub const Search = struct {
+    // Search results are a flat array of (score, show) pairs; a page of 100
+    // matches comfortably fits well under this.
+    response_buf: [64 * 1024]u8 = undefined,
+    state: union(enum) {
+        waiting: struct {
+            fetcher: sphtud.io.SimpleHttpTls,
+            service_id: usize,
+            alloc: std.mem.Allocator,
+        },
+        finished: []const RemoteTvShow,
     },
-    finished: []const RemoteTvShow,
 
     pub fn initPinned(
         self: *Search,
@@ -100,12 +106,12 @@ pub const Search = union(enum) {
         // Pin the fetcher in its final location: SimpleHttpTls is
         // self-referential, and `Search` itself is heap-allocated and never
         // moved, so an in-place `initPinned` is safe.
-        self.* = .{ .waiting = .{ .fetcher = undefined, .service_id = service_id } };
-        try self.waiting.fetcher.initPinned(alloc, try .parse(url), .{}, spawner, service_id);
+        self.state = .{ .waiting = .{ .fetcher = undefined, .service_id = service_id, .alloc = alloc } };
+        try self.state.waiting.fetcher.initPinned(&self.response_buf, try .parse(url), .{}, spawner, service_id);
     }
 
     pub fn poll(self: *Search, loop: *sphtud.io.Loop) !?[]const RemoteTvShow {
-        switch (self.*) {
+        switch (self.state) {
             .waiting => |*p| {
                 // Mirror Rust's `App::search`, which logs and falls back to an
                 // empty result set on any tv_maze failure rather than failing
@@ -115,7 +121,7 @@ pub const Search = union(enum) {
                     return self.finish(&.{});
                 } orelse return null;
 
-                const results = parseResults(p.fetcher.alloc, body) catch |e| {
+                const results = parseResults(p.alloc, body) catch |e| {
                     std.log.err("Failed to parse tv search: {t}", .{e});
                     return self.finish(&.{});
                 };
@@ -129,13 +135,13 @@ pub const Search = union(enum) {
     // Tear down the fetcher and transition to `finished`. Takes `self` by
     // pointer; the caller must not touch the `waiting` payload afterwards.
     fn finish(self: *Search, results: []const RemoteTvShow) []const RemoteTvShow {
-        self.waiting.fetcher.deinit();
-        self.* = .{ .finished = results };
+        self.state.waiting.fetcher.deinit();
+        self.state = .{ .finished = results };
         return results;
     }
 
     pub fn deinit(self: *Search) void {
-        switch (self.*) {
+        switch (self.state) {
             .waiting => |*p| p.fetcher.deinit(),
             .finished => {},
         }
@@ -143,10 +149,15 @@ pub const Search = union(enum) {
 };
 
 pub const Episodes = struct {
+    // This has to be pretty big. Days of our lives has like 10k episodes, and
+    // a compressed size of around 5-600K. Usually I would want more margin,
+    // but days of our lives is an anomaly so 2x is fine
+    response_buf: [1024 * 1024]u8 = undefined,
     state: union(enum) {
         wait: struct {
             fetcher: sphtud.io.SimpleHttpTls,
             service_id: usize,
+            alloc: std.mem.Allocator,
         },
         finished: []const RemoteEpisode,
     },
@@ -160,9 +171,9 @@ pub const Episodes = struct {
     ) !void {
         const episodes_url = try std.fmt.allocPrint(alloc, "https://api.tvmaze.com/shows/{d}/episodes", .{remote_id.inner});
 
-        self.state = .{ .wait = .{ .service_id = service_id, .fetcher = undefined } };
+        self.state = .{ .wait = .{ .service_id = service_id, .fetcher = undefined, .alloc = alloc } };
         try self.state.wait.fetcher.initPinned(
-            alloc,
+            &self.response_buf,
             try .parse(episodes_url),
             // Episodes response can be like 5M+ of highly compressible json.
             // Our response buffer is duplicated pretty heavily (it makes it
@@ -184,7 +195,7 @@ pub const Episodes = struct {
         switch (self.state) {
             .wait => |*w| {
                 const body = try w.fetcher.poll(loop, w.service_id) orelse return null;
-                const result = try parseEpisodes(scratch, w.fetcher.alloc, body);
+                const result = try parseEpisodes(scratch, w.alloc, body);
                 w.fetcher.deinit();
                 self.state = .{ .finished = result };
                 return self.state.finished;
@@ -203,6 +214,7 @@ pub const Episodes = struct {
 pub const ShowMeta = struct {
     alloc: std.mem.Allocator,
     show: sphtud.io.SimpleHttpTls,
+    show_response_buf: [16 * 1024]u8 = undefined,
     episodes: Episodes,
     service_id: usize,
     state: union(enum) {
@@ -233,7 +245,7 @@ pub const ShowMeta = struct {
             .service_id = service_id,
             .state = .wait,
         };
-        try self.show.initPinned(alloc, try .parse(show_url), .{}, spawner, service_id);
+        try self.show.initPinned(&self.show_response_buf, try .parse(show_url), .{}, spawner, service_id);
         try self.episodes.initPinned(alloc, remote_id, spawner, service_id);
     }
 

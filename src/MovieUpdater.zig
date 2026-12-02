@@ -15,6 +15,7 @@ timer_service: *sphtud.io.TimerService,
 rate_limiter: *sphtud.util.RateLimiter,
 scratch: sphtud.alloc.LinearAllocator,
 base_id: usize,
+query_pages_response_buf: [256 * 1024]u8 = undefined,
 state: union(enum) {
     idle,
     query_pages: struct {
@@ -148,7 +149,7 @@ pub fn trigger(self: *MovieUpdater) !void {
     self.state = .{ .query_pages = .{ .req = undefined, .movies = to_update } };
     // Wikidata only honors `format=json` on the query param; CSV/TSV
     // require asking via the `Accept` header instead.
-    try self.state.query_pages.req.initPinned(gpa, uri, .{ .accept = "text/tab-separated-values" }, self.spawner, self.timer_service, self.rate_limiter, self.base_id);
+    try self.state.query_pages.req.initPinned(&self.query_pages_response_buf, uri, .{ .accept = "text/tab-separated-values" }, self.spawner, self.timer_service, self.rate_limiter, self.base_id);
 }
 
 pub fn poll(self: *MovieUpdater, loop: *sphtud.io.Loop, id: usize) !void {

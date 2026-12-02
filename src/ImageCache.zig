@@ -12,6 +12,11 @@ const ImageCache = @This();
 
 const user_agent = @import("user_agent.zig").user_agent;
 
+// Thumbnails/posters served by TVMaze and Wikipedia's "preferred" rendition
+// are typically well under 500 KiB; 2 MiB covers oversized poster art
+// without being wasteful.
+const fetch_response_buf_size = 2 * 1024 * 1024;
+
 pub fn init(
     dir: c_int,
     spawner: *sphtud.io.tls.Spawner,
@@ -27,24 +32,60 @@ pub fn init(
     };
 }
 
-pub const Get = union(enum) {
-    fetching: struct {
-        cache_dir: c_int,
-        url: []const u8,
-        fetcher: *sphtud.io.LimitedHttpTls,
-        service_id: usize,
+pub const Get = struct {
+    response_buf: [fetch_response_buf_size]u8 = undefined,
+    state: union(enum) {
+        fetching: struct {
+            cache_dir: c_int,
+            url: []const u8,
+            fetcher: sphtud.io.LimitedHttpTls,
+            service_id: usize,
+        },
+        finished: []const u8,
     },
-    finished: []const u8,
+
+    pub fn initPinned(self: *Get, image_cache: *ImageCache, url: []const u8, service_id: usize) !void {
+        var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const filename = try encodeUrl(&name_buf, url);
+
+        const file_fd = sphtud.io.openat(image_cache.dir, filename, .{}, 0) catch {
+            self.state = .{
+                .fetching = .{
+                    .cache_dir = image_cache.dir,
+                    .url = url,
+                    .fetcher = undefined,
+                    .service_id = service_id,
+                },
+            };
+            const rate_limiter = if (std.mem.indexOf(u8, url, "wikipedia") != null) image_cache.wikipedia_rate_limiter else &image_cache.unlimited_rate_limiter;
+            try self.state.fetching.fetcher.initPinned(&self.response_buf, try .parse(url), .{
+                .user_agent = user_agent,
+            }, image_cache.spawner, image_cache.timer, rate_limiter, service_id);
+            return;
+        };
+        defer sphtud.io.close(file_fd);
+
+        const content_len = try sphtud.io.lseek(file_fd, 0, std.os.linux.SEEK.END);
+        _ = try sphtud.io.lseek(file_fd, 0, std.os.linux.SEEK.SET);
+
+        if (content_len > self.response_buf.len) return error.CachedImageTooLarge;
+
+        var file_reader = sphtud.io.Reader.init(file_fd, &.{});
+        const content = self.response_buf[0..content_len];
+        try file_reader.interface.readSliceAll(content);
+
+        self.state = .{ .finished = content };
+    }
 
     pub fn cancel(self: *Get) void {
-        switch (self.*) {
-            .fetching => |f| f.fetcher.deinit(),
+        switch (self.state) {
+            .fetching => |*f| f.fetcher.deinit(),
             .finished => {},
         }
     }
 
     pub fn poll(self: *Get, loop: *sphtud.io.Loop) !?[]const u8 {
-        switch (self.*) {
+        switch (self.state) {
             .fetching => |*params| {
                 const data = try params.fetcher.poll(loop, params.service_id) orelse return null;
 
@@ -52,7 +93,7 @@ pub const Get = union(enum) {
 
                 params.fetcher.deinit();
 
-                self.* = .{ .finished = data };
+                self.state = .{ .finished = data };
                 return data;
             },
             .finished => |res| return res,
@@ -73,34 +114,6 @@ fn writeToCache(dir: c_int, url: []const u8, data: []const u8) !void {
     defer sphtud.io.close(file_fd);
 
     try sphtud.io.writeAll(data, file_fd);
-}
-
-pub fn get(self: *ImageCache, gpa: std.mem.Allocator, url: []const u8, service_id: usize) !Get {
-    var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const filename = try encodeUrl(&name_buf, url);
-
-    const file_fd = sphtud.io.openat(self.dir, filename, .{}, 0) catch {
-        const fetcher = try gpa.create(sphtud.io.LimitedHttpTls);
-        const rate_limiter = if (std.mem.indexOf(u8, url, "wikipedia") != null) self.wikipedia_rate_limiter else &self.unlimited_rate_limiter;
-        try fetcher.initPinned(gpa, try .parse(url), .{
-            .user_agent = user_agent,
-        }, self.spawner, self.timer, rate_limiter, service_id);
-        return .{
-            .fetching = .{
-                .cache_dir = self.dir,
-                .fetcher = fetcher,
-                .service_id = service_id,
-                .url = url,
-            },
-        };
-    };
-    defer sphtud.io.close(file_fd);
-
-    var file_reader = sphtud.io.Reader.init(file_fd, &.{});
-    var content_writer = std.Io.Writer.Allocating.init(gpa);
-    _ = try file_reader.interface.streamRemaining(&content_writer.writer);
-
-    return .{ .finished = content_writer.written() };
 }
 
 fn encodeUrl(buf: []u8, url: []const u8) ![:0]const u8 {

@@ -4,6 +4,8 @@ const types = @import("../types.zig");
 const util = @import("util.zig");
 const wikipedia = @import("../wikipedia.zig");
 
+const page_response_buf_size = util.page_response_buf_size + 256 * 1024;
+
 alloc: std.mem.Allocator,
 service_id: usize,
 page: sphtud.io.LimitedHttpTls,
@@ -14,6 +16,28 @@ rate_limiter: *sphtud.util.RateLimiter,
 info: ?util.InfoboxFilm,
 imdb_id: ?util.ImdbRef,
 poster_uri: []const u8,
+
+// The article fetch goes through the JSON-wrapped revisions API rather
+// than action=raw (see `util.page_response_buf_size` for that path, used
+// by SearchMovieResolver.zig) so that the title comes back alongside the
+// wikitext instead of requiring a second request - see `poll` below. That
+// means this buffer has to hold the JSON envelope and escaping overhead on
+// top of the wikitext itself; real wikitext's escaping needs (mostly
+// newlines and quotes, each adding one byte) are modest, so a comfortable
+// margin over `util.page_response_buf_size` covers it without guessing a
+// fresh number from scratch.
+page_response_buf: [page_response_buf_size]u8 = undefined,
+// Small id-lookup response (wikibase item id for the page).
+wikipedia_pageprops_response_buf: [16 * 1024]u8 = undefined,
+// Response to the scoped `action=wbgetclaims&property=P345` request (see
+// `util.wikidataClaimsUri`) rather than a full wikidata entity dump - we
+// only ever read the P345 (IMDb id) claim out of it (see
+// `imdbFromWikiData`), and asking wikidata to filter server-side means
+// there's no claims-graph-for-every-other-property/labels-in-every-language
+// bulk to discard client-side.
+wikipedia_entity_response_buf: [32 * 1024]u8 = undefined,
+// Small file-metadata JSON object.
+poster_meta_response_buf: [8 * 1024]u8 = undefined,
 
 page_state: enum {
     wait,
@@ -68,10 +92,10 @@ fn initImpl(self: *@This(), alloc: std.mem.Allocator, page_uri: std.Uri, pagepro
         .page_state = .wait,
         .wikidata_state = .wait_id,
     };
-    try self.page.initPinned(alloc, page_uri, .{ .user_agent = util.user_agent }, spawner, timer_service, rate_limiter, service_id);
+    try self.page.initPinned(&self.page_response_buf, page_uri, .{ .user_agent = util.user_agent }, spawner, timer_service, rate_limiter, service_id);
     errdefer self.page.deinit();
 
-    try self.wikidata.initPinned(alloc, pageprops_uri, .{ .user_agent = util.user_agent }, spawner, timer_service, rate_limiter, service_id);
+    try self.wikidata.initPinned(&self.wikipedia_pageprops_response_buf, pageprops_uri, .{ .user_agent = util.user_agent }, spawner, timer_service, rate_limiter, service_id);
     errdefer self.wikidata.deinit();
 }
 
@@ -92,7 +116,7 @@ pub fn poll(self: *@This(), spawner: *sphtud.io.tls.Spawner, loop: *sphtud.io.Lo
             self.wikidata.deinit();
             wikidata_opt = null;
             try self.wikidata.initPinned(
-                self.alloc,
+                &self.wikipedia_entity_response_buf,
                 data_uri,
                 .{ .user_agent = util.user_agent },
                 spawner,
@@ -149,7 +173,7 @@ pub fn poll(self: *@This(), spawner: *sphtud.io.tls.Spawner, loop: *sphtud.io.Lo
 
             self.page.deinit();
             try self.page.initPinned(
-                self.alloc,
+                &self.poster_meta_response_buf,
                 try util.posterMetaUriFromFilename(self.alloc, self.info.?.poster_filename),
                 .{ .user_agent = util.user_agent },
                 spawner,
