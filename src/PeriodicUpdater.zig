@@ -5,6 +5,7 @@ const tv_maze = @import("tv_maze.zig");
 const types = @import("types.zig");
 
 alloc: *sphtud.alloc.Sphalloc,
+scratch: sphtud.alloc.LinearAllocator,
 base_id: usize,
 db: *Db,
 spawner: *sphtud.io.tls.Spawner,
@@ -37,10 +38,11 @@ const Updating = struct {
     }
 };
 
-pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, db: *Db, spawner: *sphtud.io.tls.Spawner, base_id: usize) !PeriodicUpdater {
+pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, db: *Db, spawner: *sphtud.io.tls.Spawner, scratch: sphtud.alloc.LinearAllocator, base_id: usize) !PeriodicUpdater {
     const alloc = try parent_alloc.makeSubAlloc("updater");
     return .{
         .alloc = alloc,
+        .scratch = scratch,
         .base_id = base_id,
         .db = db,
         .spawner = spawner,

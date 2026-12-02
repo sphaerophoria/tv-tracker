@@ -9,6 +9,7 @@ const wikipedia = @import("wikipedia.zig");
 const RemoteSearch = @import("RemoteSearch.zig");
 
 alloc: *sphtud.alloc.Sphalloc,
+scratch: sphtud.alloc.LinearAllocator,
 pool: sphtud.util.ObjectPoolSegmented(Connection, usize),
 loop: *sphtud.io.Loop,
 db: *Db,
@@ -38,7 +39,7 @@ pub const Ids = struct {
     }
 };
 
-pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, port: u16, resource_dir: c_int, db: *Db, image_cache: *ImageCache, spawner: *sphtud.io.tls.Spawner, timer_service: *sphtud.io.TimerService, rate_limiter: *sphtud.util.RateLimiter, loop: *sphtud.io.Loop, ids: Ids) !Server {
+pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, scratch: sphtud.alloc.LinearAllocator, port: u16, resource_dir: c_int, db: *Db, image_cache: *ImageCache, spawner: *sphtud.io.tls.Spawner, timer_service: *sphtud.io.TimerService, rate_limiter: *sphtud.util.RateLimiter, loop: *sphtud.io.Loop, ids: Ids) !Server {
     const socket = try sphtud.io.createTcpListener(.{
         .ip4 = .{
             .bytes = .{ 0, 0, 0, 0 },
@@ -58,6 +59,7 @@ pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, port: u16, resource_dir: c_int
 
     return .{
         .alloc = alloc,
+        .scratch = scratch,
         .pool = try .init(
             alloc.arena(),
             alloc.expansion(),
@@ -286,6 +288,9 @@ pub const Connection = struct {
     }
 
     fn handleRequest(self: *Connection, server: *Server, target: Target, extra: *?*anyopaque, event_id: usize) !?[]const u8 {
+        const cp = server.scratch.checkpoint();
+        defer server.scratch.restore(cp);
+
         const body = self.body.items;
         switch (target) {
             .get_resource => |path| return try resourceFile(self.alloc.general(), server.resource_dir, path),
@@ -337,7 +342,7 @@ pub const Connection = struct {
             .root => return try redirect(self.alloc.general(), "/watch_list.html"),
             .get_shows => {
                 const now = try sphtud.io.clock_gettime(.REALTIME);
-                const shows = try server.db.getShows(self.alloc.general(), now);
+                const shows = try server.db.getShows(server.scratch.allocator(), now);
 
                 var body_w = std.Io.Writer.Allocating.init(self.alloc.general());
                 var json_w = std.json.Stringify{
@@ -360,14 +365,14 @@ pub const Connection = struct {
                 );
             },
             .put_shows => {
-                const params = std.json.parseFromSliceLeaky(types.PutShowsRequest, self.alloc.general(), body, .{
+                const params = std.json.parseFromSliceLeaky(types.PutShowsRequest, server.scratch.allocator(), body, .{
                     .ignore_unknown_fields = true,
                 }) catch return response_400;
 
                 const now = try sphtud.io.clock_gettime(.REALTIME);
 
                 if (extra.* == null) {
-                    const existing = try server.db.getShows(self.alloc.general(), now);
+                    const existing = try server.db.getShows(server.scratch.allocator(), now);
 
                     for (existing) |show| {
                         if (show.remote_id.inner == params.remote_id) {
@@ -393,7 +398,7 @@ pub const Connection = struct {
                     };
                 }
 
-                const show = try server.db.getShow(self.alloc.general(), show_id, now) orelse return response_404;
+                const show = try server.db.getShow(server.scratch.allocator(), show_id, now) orelse return response_404;
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), show, .{});
 
                 return try respondWithContent(
@@ -404,7 +409,7 @@ pub const Connection = struct {
             },
             .get_show => |id| {
                 const now = try sphtud.io.clock_gettime(.REALTIME);
-                const show = try server.db.getShow(self.alloc.general(), id, now) orelse return response_404;
+                const show = try server.db.getShow(server.scratch.allocator(), id, now) orelse return response_404;
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), show, .{});
 
                 return try respondWithContent(
@@ -414,7 +419,7 @@ pub const Connection = struct {
                 );
             },
             .put_show => |id| {
-                const update = std.json.parseFromSliceLeaky(types.ShowUpdate, self.alloc.general(), body, .{
+                const update = std.json.parseFromSliceLeaky(types.ShowUpdate, server.scratch.allocator(), body, .{
                     .ignore_unknown_fields = true,
                 }) catch return response_400;
 
@@ -429,7 +434,7 @@ pub const Connection = struct {
                 }
 
                 const now = try sphtud.io.clock_gettime(.REALTIME);
-                const show = try server.db.getShow(self.alloc.general(), id, now) orelse return response_404;
+                const show = try server.db.getShow(server.scratch.allocator(), id, now) orelse return response_404;
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), show, .{});
 
                 return try respondWithContent(
@@ -443,7 +448,7 @@ pub const Connection = struct {
                 return response_200;
             },
             .get_show_episodes => |id| {
-                const episodes = try server.db.getEpisodesForShow(self.alloc.general(), id);
+                const episodes = try server.db.getEpisodesForShow(server.scratch.allocator(), id);
 
                 var body_w = std.Io.Writer.Allocating.init(self.alloc.general());
                 var json_w = std.json.Stringify{
@@ -465,7 +470,7 @@ pub const Connection = struct {
                 );
             },
             .get_episodes => |params| {
-                const episodes = try server.db.getEpisodesAiredBetween(self.alloc.general(), params.start_date, params.end_date);
+                const episodes = try server.db.getEpisodesAiredBetween(server.scratch.allocator(), params.start_date, params.end_date);
 
                 var body_w = std.Io.Writer.Allocating.init(self.alloc.general());
                 var json_w = std.json.Stringify{
@@ -487,13 +492,13 @@ pub const Connection = struct {
                 );
             },
             .put_episode => |id| {
-                const update = std.json.parseFromSliceLeaky(types.EpisodeUpdate, self.alloc.general(), body, .{
+                const update = std.json.parseFromSliceLeaky(types.EpisodeUpdate, server.scratch.allocator(), body, .{
                     .ignore_unknown_fields = true,
                 }) catch return response_400;
 
                 if (update.id != id.inner) return response_400;
 
-                const statuses = try self.alloc.general().alloc(types.WatchStatus, update.watch_status.len);
+                const statuses = try server.scratch.allocator().alloc(types.WatchStatus, update.watch_status.len);
                 for (update.watch_status, statuses) |src, *dst| {
                     dst.* = switch (src) {
                         .watched => |date_s| .{ .watched = .{ .inner = sphtud.datetime.Date.parse(date_s) catch return response_400 } },
@@ -504,7 +509,7 @@ pub const Connection = struct {
 
                 try server.db.setEpisodeWatchStatus(id, statuses);
 
-                const episode = try server.db.getEpisode(self.alloc.general(), id) orelse return response_404;
+                const episode = try server.db.getEpisode(server.scratch.allocator(), id) orelse return response_404;
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), episode, .{});
 
                 return try respondWithContent(
@@ -514,7 +519,7 @@ pub const Connection = struct {
                 );
             },
             .get_ratings => {
-                const ratings = try server.db.getRatings(self.alloc.general());
+                const ratings = try server.db.getRatings(server.scratch.allocator());
 
                 var body_w = std.Io.Writer.Allocating.init(self.alloc.general());
                 var json_w = std.json.Stringify{
@@ -536,12 +541,12 @@ pub const Connection = struct {
                 );
             },
             .put_ratings => {
-                const request = std.json.parseFromSliceLeaky(types.SetRatingsRequest, self.alloc.general(), body, .{
+                const request = std.json.parseFromSliceLeaky(types.SetRatingsRequest, server.scratch.allocator(), body, .{
                     .ignore_unknown_fields = true,
                 }) catch return response_400;
 
                 const id = try server.db.addRating(request.name);
-                const rating = try server.db.getRating(self.alloc.general(), id) orelse return response_404;
+                const rating = try server.db.getRating(server.scratch.allocator(), id) orelse return response_404;
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), rating, .{});
 
                 return try respondWithContent(
@@ -551,7 +556,7 @@ pub const Connection = struct {
                 );
             },
             .get_rating => |id| {
-                const rating = try server.db.getRating(self.alloc.general(), id) orelse return response_404;
+                const rating = try server.db.getRating(server.scratch.allocator(), id) orelse return response_404;
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), rating, .{});
 
                 return try respondWithContent(
@@ -561,7 +566,7 @@ pub const Connection = struct {
                 );
             },
             .put_rating => |id| {
-                const update = std.json.parseFromSliceLeaky(types.RatingUpdate, self.alloc.general(), body, .{
+                const update = std.json.parseFromSliceLeaky(types.RatingUpdate, server.scratch.allocator(), body, .{
                     .ignore_unknown_fields = true,
                 }) catch return response_400;
 
@@ -573,7 +578,7 @@ pub const Connection = struct {
                     .priority = update.priority,
                 });
 
-                const rating = try server.db.getRating(self.alloc.general(), id) orelse return response_404;
+                const rating = try server.db.getRating(server.scratch.allocator(), id) orelse return response_404;
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), rating, .{});
 
                 return try respondWithContent(
@@ -587,7 +592,7 @@ pub const Connection = struct {
                 return response_200;
             },
             .get_movies => {
-                const movies = try server.db.getMovies(self.alloc.general());
+                const movies = try server.db.getMovies(server.scratch.allocator());
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), movies, .{});
 
                 return try respondWithContent(
@@ -599,7 +604,7 @@ pub const Connection = struct {
             .put_movies => {
                 const update = std.json.parseFromSliceLeaky(struct {
                     wikipedia_page_id: i64,
-                }, self.alloc.general(), body, .{
+                }, server.scratch.allocator(), body, .{
                     .ignore_unknown_fields = true,
                 }) catch return response_400;
 
@@ -623,7 +628,7 @@ pub const Connection = struct {
                 const now = try sphtud.io.clock_gettime(.REALTIME);
                 const movie_id = try server.db.addMovie(remote_movie, now);
 
-                const movie = try server.db.getMovie(self.alloc.general(), movie_id) orelse return response_404;
+                const movie = try server.db.getMovie(server.scratch.allocator(), movie_id) orelse return response_404;
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), movie, .{});
 
                 return try respondWithContent(
@@ -633,7 +638,7 @@ pub const Connection = struct {
                 );
             },
             .get_movie => |id| {
-                const movie = try server.db.getMovie(self.alloc.general(), id) orelse return response_404;
+                const movie = try server.db.getMovie(server.scratch.allocator(), id) orelse return response_404;
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), movie, .{});
 
                 return try respondWithContent(
@@ -643,7 +648,7 @@ pub const Connection = struct {
                 );
             },
             .put_movie => |id| {
-                const update = std.json.parseFromSliceLeaky(types.MovieUpdate, self.alloc.general(), body, .{
+                const update = std.json.parseFromSliceLeaky(types.MovieUpdate, server.scratch.allocator(), body, .{
                     .ignore_unknown_fields = true,
                 }) catch return response_400;
 
@@ -661,7 +666,7 @@ pub const Connection = struct {
                     try server.db.setMovieNotes(id, notes);
                 }
 
-                const movie = try server.db.getMovie(self.alloc.general(), id) orelse return response_404;
+                const movie = try server.db.getMovie(server.scratch.allocator(), id) orelse return response_404;
                 const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), movie, .{});
 
                 return try respondWithContent(

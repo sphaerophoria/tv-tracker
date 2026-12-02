@@ -139,6 +139,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var alloc: sphtud.alloc.Sphalloc = undefined;
     try alloc.initPinned(tpa.allocator(), "root");
 
+    var scratch_buf: sphtud.alloc.BufAllocator = .init(
+        try sphtud.alloc.allocNoWrite(alloc.arena(), u8, 64 * 1024 * 1024),
+    );
+    const scratch = scratch_buf.linear();
+
     var io: sphtud.io.Runtime = undefined;
     try io.initPinned(alloc.arena(), ids.runtime);
 
@@ -156,10 +161,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var db = try Db.init(args.db_path);
     defer db.deinit();
 
-    var server = try Server.init(&alloc, args.port, resources, &db, &image_cache, &io.tls_spawner, &io.timer_service, &wikipedia_rate_limiter, &io.loop, ids.server);
+    var server = try Server.init(&alloc, scratch, args.port, resources, &db, &image_cache, &io.tls_spawner, &io.timer_service, &wikipedia_rate_limiter, &io.loop, ids.server);
     defer server.deinit();
 
-    var tv_updater = try PeriodicUpdater.init(&alloc, &db, &io.tls_spawner, ids.tv_updater.start);
+    var tv_updater = try PeriodicUpdater.init(&alloc, &db, &io.tls_spawner, scratch, ids.tv_updater.start);
     if (args.poll_indexers) try tv_updater.trigger();
 
     var movie_updater = try MovieUpdater.init(&alloc, &db, &io.tls_spawner, &io.timer_service, &wikipedia_rate_limiter, ids.movie_updater.start);
