@@ -65,7 +65,11 @@ pub fn deinit(self: *@This()) void {
 }
 
 pub fn poll(self: *@This(), spawner: *sphtud.io.tls.Spawner, loop: *sphtud.io.Loop) !PollRes {
-    const page_body_opt = try self.page.poll(loop, self.service_id);
+    // Best effort attempt if we run out of data
+    const page_body_opt: ?[]const u8 = self.page.poll(loop, self.service_id) catch |e| blk: {
+        if (e != error.WriteFailed or self.state != .wait_page) return e;
+        break :blk &self.page_response_buf;
+    };
     const page_body = page_body_opt orelse return .wait;
 
     switch (self.state) {

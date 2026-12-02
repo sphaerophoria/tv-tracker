@@ -58,7 +58,6 @@ const ResolveState = struct {
             std.log.info("Retrieving movie info for {s}", .{job.title});
             self.running_jobs[idx] = job;
             self.running[idx].initTitlePinned(
-                self.sub_allocs[idx].general(),
                 job.title,
                 parent.spawner,
                 parent.timer_service,

@@ -297,14 +297,15 @@ pub const Connection = struct {
             .search => |query| {
                 if (extra.* == null) {
                     const searcher = try self.alloc.arena().create(RemoteSearch);
+                    const buffers = try self.alloc.arena().create(RemoteSearch.Buffers(Ids.connection_concurrency));
                     try searcher.initPinned(
-                        self.alloc.general(),
+                        Ids.connection_concurrency,
+                        buffers,
                         query,
                         server.spawner,
                         server.timer_service,
                         server.rate_limiter,
                         self.base_id,
-                        Ids.connection_concurrency,
                     );
                     extra.* = searcher;
                 }
@@ -612,7 +613,6 @@ pub const Connection = struct {
                     // Create some object who's input is a wikipedia page id and who's output is a RemoteMovie
                     const resolver = try self.alloc.arena().create(wikipedia.RemoteMovieResolver);
                     try resolver.initPinned(
-                        self.alloc.arena(),
                         update.wikipedia_page_id,
                         server.spawner,
                         server.timer_service,

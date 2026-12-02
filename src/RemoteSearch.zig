@@ -35,20 +35,24 @@ const Ids = struct {
     }
 };
 
+pub fn Buffers(comptime connection_concurrency: usize) type {
+    comptime std.debug.assert(connection_concurrency >= 2);
+
+    return struct {
+        movies: wikipedia.Search.Buffers(connection_concurrency - 1),
+    };
+}
+
 pub fn initPinned(
     self: *RemoteSearch,
-    alloc: std.mem.Allocator,
+    comptime connection_concurrency: usize,
+    buffers: *Buffers(connection_concurrency),
     query_percent_encoded: []const u8,
     spawner: *sphtud.io.tls.Spawner,
     timer_service: *sphtud.io.TimerService,
     rate_limiter: *sphtud.util.RateLimiter,
     base_id: usize,
-    concurrency: usize,
 ) !void {
-    if (concurrency < 2) return error.ConcurrencyTooLow;
-
-    const movie_concurrency = concurrency - 1;
-
     try self.tv.initPinned(
         query_percent_encoded,
         spawner,
@@ -57,13 +61,14 @@ pub fn initPinned(
     errdefer self.tv.deinit();
 
     try self.movies.initPinned(
-        alloc,
+        connection_concurrency - 1,
+        &buffers.movies,
         query_percent_encoded,
         spawner,
         timer_service,
         rate_limiter,
         Ids.movies(base_id),
-        movie_concurrency,
+        connection_concurrency - 1,
     );
     errdefer self.movies.deinit();
 }
