@@ -88,14 +88,7 @@ pub fn poll(self: *@This(), spawner: *sphtud.io.tls.Spawner, loop: *sphtud.io.Lo
         .wait_id => blk: {
             const wikibase_id = try util.parseWikibaseIdFromPageProps(self.alloc, wikidata_opt orelse break :blk);
 
-            //https://www.wikidata.org/wiki/Special:EntityData/Q14650496.json
-            const next_path = try std.fmt.allocPrint(self.alloc, "/wiki/Special:EntityData/{s}.json", .{wikibase_id});
-
-            const data_uri = std.Uri{
-                .scheme = "https",
-                .host = .{ .raw = "www.wikidata.org" },
-                .path = .{ .percent_encoded = next_path },
-            };
+            const data_uri = try util.wikidataClaimsUri(self.alloc, wikibase_id);
             self.wikidata.deinit();
             wikidata_opt = null;
             try self.wikidata.initPinned(
@@ -175,7 +168,7 @@ pub fn poll(self: *@This(), spawner: *sphtud.io.tls.Spawner, loop: *sphtud.io.Lo
             }
 
             const wikidata = wikidata_opt orelse return null;
-            self.imdb_id = .{ .direct = util.imdbFromWikiData(self.alloc, wikidata) orelse return error.InvalidData };
+            self.imdb_id = .{ .direct = util.imdbFromWikiDataClaims(self.alloc, wikidata) orelse return error.InvalidData };
             imdb_ref = self.imdb_id.?;
         },
     }

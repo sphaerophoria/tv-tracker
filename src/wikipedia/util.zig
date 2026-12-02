@@ -155,27 +155,35 @@ pub fn parseImdbId(movie_title: []const u8, page_source: []const u8) !ImdbRef {
     return best_ref;
 }
 
-pub fn imdbFromWikiData(alloc: std.mem.Allocator, body: []const u8) ?[]const u8 {
-    var parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{}) catch return null;
-    if (parsed != .object) return null;
-    const entities = parsed.object.get("entities") orelse return null;
-    if (entities != .object) return null;
-    var entity_it = entities.object.iterator();
-    const entity = entity_it.next() orelse return null;
-    if (entity.value_ptr.* != .object) return null;
-    const claims = entity.value_ptr.object.get("claims") orelse return null;
-    if (claims != .object) return null;
-    const imdb_prop = claims.object.get("P345") orelse return null;
-
-    const imdb_prop_parsed = std.json.parseFromValueLeaky([]const struct {
-        mainsnak: struct {
-            datavalue: struct {
-                value: []const u8,
-            },
+// Data should come from wikidataClaimsUri
+pub fn imdbFromWikiDataClaims(alloc: std.mem.Allocator, body: []const u8) ?[]const u8 {
+    const Response = struct {
+        claims: struct {
+            P345: []const struct {
+                mainsnak: struct {
+                    datavalue: struct {
+                        value: []const u8,
+                    },
+                },
+            } = &.{},
         },
-    }, alloc, imdb_prop, .{ .ignore_unknown_fields = true }) catch return null;
-    if (imdb_prop_parsed.len == 0) return null;
-    return imdb_prop_parsed[0].mainsnak.datavalue.value;
+    };
+
+    const parsed = std.json.parseFromSliceLeaky(Response, alloc, body, .{ .ignore_unknown_fields = true }) catch return null;
+
+    const snaks = parsed.claims.P345;
+    if (snaks.len == 0) return null;
+    return snaks[0].mainsnak.datavalue.value;
+}
+
+pub fn wikidataClaimsUri(alloc: std.mem.Allocator, wikibase_id: []const u8) !std.Uri {
+    const query = try std.fmt.allocPrint(alloc, "action=wbgetclaims&property=P345&entity={s}&format=json", .{wikibase_id});
+    return std.Uri{
+        .scheme = "https",
+        .host = .{ .raw = "www.wikidata.org" },
+        .path = .{ .percent_encoded = "/w/api.php" },
+        .query = .{ .percent_encoded = query },
+    };
 }
 
 pub fn parseWikibaseIdFromPageProps(alloc: std.mem.Allocator, body: []const u8) ![]const u8 {
@@ -263,4 +271,13 @@ test "parseImdbId odyssey falls back to wikidata name" {
     const source = @embedFile("res/odyssey.txt");
     const ref = try parseImdbId("The Odyssey", source);
     try std.testing.expectEqualDeep(ImdbRef{ .wikidata_name = "The Odyssey" }, ref);
+}
+
+test "imdbFromWikiData furious 7" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const body = @embedFile("res/wikidata_claims_furious_7.json");
+    const imdb_id = imdbFromWikiDataClaims(arena.allocator(), body);
+    try std.testing.expectEqualStrings("tt2820852", imdb_id orelse return error.TestExpectedEqual);
 }
