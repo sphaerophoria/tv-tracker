@@ -187,26 +187,25 @@ pub fn wikidataClaimsUri(alloc: std.mem.Allocator, wikibase_id: []const u8) !std
 }
 
 pub fn parseWikibaseIdFromPageProps(alloc: std.mem.Allocator, body: []const u8) ![]const u8 {
-    const Outer = struct {
-        query: struct {
-            pages: std.json.Value,
-        },
-    };
-
-    const outer = try std.json.parseFromSliceLeaky(Outer, alloc, body, .{ .ignore_unknown_fields = true });
-    if (outer.query.pages != .object) return error.InvalidResponse;
-
-    var it = outer.query.pages.object.iterator();
-    const inner_value = it.next() orelse return error.InvalidResponse;
-
-    const Inner = struct {
+    const Page = struct {
         pageprops: struct {
             wikibase_item: []const u8,
         },
     };
 
-    const inner = try std.json.parseFromValueLeaky(Inner, alloc, inner_value.value_ptr.*, .{ .ignore_unknown_fields = true });
-    return inner.pageprops.wikibase_item;
+    const Outer = struct {
+        query: struct {
+            // Object keyed by page id (unknown ahead of time) - a typed
+            // map beats a generic `std.json.Value` here.
+            pages: std.json.ArrayHashMap(Page),
+        },
+    };
+
+    const outer = try std.json.parseFromSliceLeaky(Outer, alloc, body, .{ .ignore_unknown_fields = true });
+    const pages = outer.query.pages.map.values();
+    if (pages.len == 0) return error.InvalidResponse;
+
+    return pages[0].pageprops.wikibase_item;
 }
 
 pub fn pageUriFromPageId(alloc: std.mem.Allocator, page_id: i64) !std.Uri {
