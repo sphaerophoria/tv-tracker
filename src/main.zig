@@ -161,7 +161,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var db = try Db.init(args.db_path);
     defer db.deinit();
 
-    var server = try Server.init(&alloc, scratch, args.port, resources, &db, &image_cache, &io.tls_spawner, &io.timer_service, &wikipedia_rate_limiter, &io.loop, ids.server);
+    var server = try Server.init(alloc.arena(), scratch, args.port, resources, &db, &image_cache, &io.tls_spawner, &io.timer_service, &wikipedia_rate_limiter, &io.loop, ids.server);
     defer server.deinit();
 
     const tv_updater = try alloc.arena().create(PeriodicUpdater);

@@ -8,9 +8,8 @@ const types = @import("types.zig");
 const wikipedia = @import("wikipedia.zig");
 const RemoteSearch = @import("RemoteSearch.zig");
 
-alloc: *sphtud.alloc.Sphalloc,
 scratch: sphtud.alloc.LinearAllocator,
-pool: sphtud.util.ObjectPoolSegmented(Connection, usize),
+pool: sphtud.util.ObjectPoolLinear(Connection),
 loop: *sphtud.io.Loop,
 db: *Db,
 image_cache: *ImageCache,
@@ -39,7 +38,7 @@ pub const Ids = struct {
     }
 };
 
-pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, scratch: sphtud.alloc.LinearAllocator, port: u16, resource_dir: c_int, db: *Db, image_cache: *ImageCache, spawner: *sphtud.io.tls.Spawner, timer_service: *sphtud.io.TimerService, rate_limiter: *sphtud.util.RateLimiter, loop: *sphtud.io.Loop, ids: Ids) !Server {
+pub fn init(alloc: std.mem.Allocator, scratch: sphtud.alloc.LinearAllocator, port: u16, resource_dir: c_int, db: *Db, image_cache: *ImageCache, spawner: *sphtud.io.tls.Spawner, timer_service: *sphtud.io.TimerService, rate_limiter: *sphtud.util.RateLimiter, loop: *sphtud.io.Loop, ids: Ids) !Server {
     const socket = try sphtud.io.createTcpListener(.{
         .ip4 = .{
             .bytes = .{ 0, 0, 0, 0 },
@@ -55,15 +54,10 @@ pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, scratch: sphtud.alloc.LinearAl
         .read = true,
     });
 
-    const alloc = try parent_alloc.makeSubAlloc("server");
-
     return .{
-        .alloc = alloc,
         .scratch = scratch,
-        .pool = try .init(
-            alloc.arena(),
-            alloc.expansion(),
-            8,
+        .pool = try .initAlloc(
+            alloc,
             (ids.connection.end - ids.connection.start + 1) / Ids.connection_concurrency,
         ),
         .loop = loop,
@@ -84,7 +78,6 @@ pub fn deinit(self: *Server) void {
     }
 
     sphtud.io.close(self.listener);
-    self.alloc.deinit();
 }
 
 pub fn service(self: *Server, id: usize, comptime ids: Ids) void {
@@ -105,7 +98,10 @@ pub fn service(self: *Server, id: usize, comptime ids: Ids) void {
                 .finish => {
                     const base_id = conn.base_id;
                     conn.deinit();
-                    self.pool.release(self.alloc.expansion(), conn_id);
+                    sphtud.alloc.decommit(std.mem.asBytes(conn)) catch |e| {
+                        std.log.err("Failed to decommit connection memory: {t}", .{e});
+                    };
+                    self.pool.release(conn_id);
                     for (base_id..base_id + Ids.connection_concurrency) |i| {
                         self.loop.clearEvents(i);
                     }
@@ -120,9 +116,8 @@ fn tryAccept(self: *Server, comptime ids: Ids) !void {
     const conn_fd = try sphtud.io.accept(self.listener);
     errdefer sphtud.io.close(conn_fd);
 
-    const expansion_alloc = self.alloc.expansion();
-    const conn = try self.pool.acquire(expansion_alloc);
-    errdefer self.pool.release(expansion_alloc, conn.handle);
+    const conn = try self.pool.acquire();
+    errdefer self.pool.release(conn.handle);
 
     try self.loop.register(.{
         .id = ids.connection.start + conn.handle * Ids.connection_concurrency,
@@ -131,35 +126,68 @@ fn tryAccept(self: *Server, comptime ids: Ids) !void {
         .write = true,
     });
 
+    // Every buffer below is freshly decommitted (or never-touched) reserved
+    // address space; writing `undefined` into multi-MB fields one byte at a
+    // time to satisfy safety checks would be wasted work.
+    @setRuntimeSafety(false);
     conn.val.* = .{
-        .alloc = try self.alloc.makeSubAlloc("connection"),
+        .alloc_buf = undefined,
+        .alloc = .init(&conn.val.alloc_buf),
+        .extra = .{ .tag = .none, .storage = undefined },
         .fd = conn_fd,
         .reader_buf = undefined,
         .writer_buf = undefined,
-        .body_buf = undefined,
         .reader = .init(conn_fd, &conn.val.reader_buf),
         .http_reader = .init(&conn.val.reader.interface),
         .writer = .init(conn_fd, &conn.val.writer_buf),
-        .body = .empty,
+        .body_buf = undefined,
+        .body = std.Io.Writer.fixed(&conn.val.body_buf),
+        .response_header_buf = undefined,
+        .response_body_buf = undefined,
         .state = .recv_head,
         .base_id = ids.connection.start + conn.handle * Ids.connection_concurrency,
     };
 }
 
 pub const Connection = struct {
+    const SearchExtra = struct {
+        buffers: RemoteSearch.Buffers(Ids.connection_concurrency),
+        remote: RemoteSearch,
+    };
+
+    const ExtraStorage = sphtud.util.BigUnion(union(enum) {
+        none,
+        image: ImageCache.Get,
+        search: SearchExtra,
+        show_meta: tv_maze.ShowMeta,
+        remote_movie: wikipedia.RemoteMovieResolver,
+    });
+
+    alloc_buf: [32 * 1024]u8,
     // Reset at the end of every response
-    alloc: *sphtud.alloc.Sphalloc,
+    alloc: sphtud.alloc.BufAllocator,
+
+    extra: ExtraStorage,
 
     fd: c_int,
     reader_buf: [4096]u8,
     reader: sphtud.io.Reader,
     writer_buf: [4096]u8,
     writer: sphtud.io.Writer,
-    body_buf: [4096]u8,
     http_reader: sphtud.http.HttpRequestReader,
     base_id: usize,
 
-    body: std.ArrayList(u8),
+    body_buf: [4 * 1024 * 1024]u8,
+    body: std.Io.Writer,
+
+    // Status line plus Content-Length/Content-Type/Location headers never
+    // come close to filling this; sized generously like the other
+    // per-connection buffers since it's reserved virtual address space, not
+    // committed memory.
+    response_header_buf: [4096]u8,
+    // Maximum body size, excluding image responses as those are buffered by
+    // the image cache
+    response_body_buf: [256 * 1024]u8,
 
     state: union(enum) {
         recv_head,
@@ -170,50 +198,41 @@ pub const Connection = struct {
         handle: struct {
             req: sphtud.http.HttpRequestHeader,
             target: Target,
-
-            // Type erased response data. Types are resolved according to which target
-            // is being processed
-            extra_data: ?*anyopaque,
         },
         respond: struct {
             req: sphtud.http.HttpRequestHeader,
-            response: []const u8,
+            header: []const u8,
+            body: []const u8,
         },
     },
 
+    // Forces @alignOf(Connection) to a full page, which in turn forces
+    // @sizeOf(Connection) to be rounded up to a page multiple (the ABI
+    // requires size to be a multiple of alignment). Since ObjectPoolLinear
+    // allocates the backing `items` slice with alignment == @alignOf(T),
+    // and the stride between elements is @sizeOf(T), every Connection in
+    // the pool ends up on its own page boundary rather than just the first.
+    _page_align: [0]u8 align(std.heap.pageSize()) = .{},
+
+    comptime {
+        std.debug.assert(@alignOf(Connection) == std.heap.pageSize());
+        std.debug.assert(@sizeOf(Connection) % std.heap.pageSize() == 0);
+    }
+
     pub fn deinit(self: *Connection) void {
         self.resetExtra();
-        self.alloc.deinit();
         sphtud.io.close(self.fd);
     }
 
     fn resetExtra(self: *Connection) void {
-        switch (self.state) {
-            .handle => |hp| blk: {
-                switch (hp.target) {
-                    .get_image => {
-                        const getter: *ImageCache.Get = @ptrCast(@alignCast((hp.extra_data orelse break :blk)));
-                        getter.cancel();
-                    },
-                    .search => {
-                        const searcher: *RemoteSearch = @ptrCast(@alignCast((hp.extra_data orelse break :blk)));
-                        searcher.deinit();
-                    },
-                    .put_shows => {
-                        const retriever: *tv_maze.ShowMeta = @ptrCast(@alignCast((hp.extra_data orelse break :blk)));
-                        retriever.deinit();
-                    },
-                    .put_movies => {
-                        const resolver: *wikipedia.RemoteMovieResolver = @ptrCast(@alignCast((hp.extra_data orelse break :blk)));
-                        resolver.deinit();
-                    },
-                    else => {
-                        std.debug.assert(hp.extra_data == null);
-                    },
-                }
-            },
-            else => {},
+        switch (self.extra.asPtr()) {
+            .none => {},
+            .image => |v| v.cancel(),
+            .search => |v| v.remote.deinit(),
+            .show_meta => |v| v.deinit(),
+            .remote_movie => |v| v.deinit(),
         }
+        self.extra.tag = .none;
     }
 
     const PollRes = enum {
@@ -241,7 +260,10 @@ pub const Connection = struct {
     fn tryPoll(self: *Connection, server: *Server, event_id: usize) !PollRes {
         sw: switch (self.state) {
             .recv_head => {
-                const res = try self.http_reader.poll(self.alloc.arena(), &self.body_buf);
+                // We always immediately `streamRemaining` the returned body
+                // reader into `self.body` below rather than pulling small
+                // reads through its own buffer, so it doesn't need one
+                const res = try self.http_reader.poll(self.alloc.allocator(), &.{});
 
                 self.state = .{ .recv_body = .{
                     .req = res.header,
@@ -254,116 +276,161 @@ pub const Connection = struct {
                 // (e.g. a keep-alive GET) has a "read until close" body reader,
                 // so reading it would block until the connection closes.
                 if (getContentLength(r.req) != null) {
-                    try r.body_reader.appendRemaining(self.alloc.general(), &self.body, .unlimited);
+                    _ = try r.body_reader.streamRemaining(&self.body);
                 }
 
                 const target_s = r.req.target;
                 const target = Target.parse(r.req.method, target_s);
-                self.state = .{ .handle = .{ .req = r.req, .target = target, .extra_data = null } };
+                self.state = .{ .handle = .{ .req = r.req, .target = target } };
                 continue :sw self.state;
             },
             .handle => |*params| {
-                const msg = if (self.handleRequest(server, params.target, &params.extra_data, event_id)) |msg| msg orelse return .wait else |e| msg: {
+                const msg = if (self.handleRequest(server, params.target, event_id)) |msg| msg orelse return .wait else |e| msg: {
                     std.log.err("Failed to handle {s}: {t}", .{ params.req.target, e });
+                    if (@errorReturnTrace()) |et| {
+                        std.debug.dumpErrorReturnTrace(et);
+                    }
                     break :msg response_500;
                 };
 
-                self.resetExtra();
-                self.state = .{ .respond = .{ .response = msg, .req = params.req } };
+                self.state = .{ .respond = .{ .header = msg.header, .body = msg.body, .req = params.req } };
                 continue :sw self.state;
             },
             .respond => |*ctx| {
-                try self.sendResponse(&ctx.response);
+                try self.sendResponse(&ctx.header, &ctx.body);
 
                 if (try wantsClose(ctx.req)) {
                     return .finish;
                 }
 
-                try self.alloc.reset();
-                self.body = .empty;
+                self.resetExtra();
+                self.alloc.reset();
+                self.body = std.Io.Writer.fixed(&self.body_buf);
                 self.state = .recv_head;
                 continue :sw self.state;
             },
         }
     }
 
-    fn handleRequest(self: *Connection, server: *Server, target: Target, extra: *?*anyopaque, event_id: usize) !?[]const u8 {
+    pub const Response = struct {
+        header: []const u8,
+        body: []const u8 = "",
+    };
+
+    fn jsonResponse(self: *Connection, value: anytype, content_type: []const u8) !Response {
+        var body_w = std.Io.Writer.fixed(&self.response_body_buf);
+        var json_w = std.json.Stringify{ .writer = &body_w };
+        try json_w.write(value);
+        return self.respondWithContent(body_w.buffered(), content_type);
+    }
+
+    fn jsonIdKeyedResponse(self: *Connection, items: anytype, content_type: []const u8) !Response {
+        var body_w = std.Io.Writer.fixed(&self.response_body_buf);
+        var json_w = std.json.Stringify{ .writer = &body_w };
+
+        try json_w.beginObject();
+        for (items) |item| {
+            var id_s_buf: [64]u8 = undefined;
+            const id_s = try std.fmt.bufPrint(&id_s_buf, "{d}", .{item.id.inner});
+            try json_w.objectField(id_s);
+            try json_w.write(item);
+        }
+        try json_w.endObject();
+
+        return self.respondWithContent(body_w.buffered(), content_type);
+    }
+
+    fn respondWithContent(self: *Connection, content: []const u8, content_type: ?[]const u8) !Response {
+        var header_w = std.Io.Writer.fixed(&self.response_header_buf);
+        var httpw = sphtud.http.HttpWriter.init(&header_w);
+        try httpw.startResponse(.{
+            .status = .ok,
+            .content_length = content.len,
+            .content_type = content_type,
+        });
+        try httpw.startBody();
+
+        return .{ .header = header_w.buffered(), .body = content };
+    }
+
+    fn resourceFile(self: *Connection, resources: c_int, target: []const u8) !Response {
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try targetAsResourcePath(&path_buf, target);
+
+        const file_fd = sphtud.io.openat(resources, path, .{}, 0) catch return response_404;
+        defer sphtud.io.close(file_fd);
+
+        const content_len = try sphtud.io.lseek(file_fd, 0, sys.SEEK.END);
+        _ = try sphtud.io.lseek(file_fd, 0, sys.SEEK.SET);
+        if (content_len > self.response_body_buf.len) return error.ResourceTooLarge;
+
+        var file_reader = sphtud.io.Reader.init(file_fd, &.{});
+        const content = self.response_body_buf[0..content_len];
+        try file_reader.interface.readSliceAll(content);
+
+        return self.respondWithContent(content, contentTypeFromTarget(target));
+    }
+
+    fn redirect(self: *Connection, target: []const u8) !Response {
+        var header_w = std.Io.Writer.fixed(&self.response_header_buf);
+        var w = sphtud.http.HttpWriter.init(&header_w);
+        try w.startResponse(.{
+            .status = .found,
+            .content_length = 0,
+        });
+        try w.appendHeader("Location", target);
+        try w.startBody();
+
+        return .{ .header = header_w.buffered() };
+    }
+
+    fn handleRequest(self: *Connection, server: *Server, target: Target, event_id: usize) !?Response {
         const cp = server.scratch.checkpoint();
         defer server.scratch.restore(cp);
 
-        const body = self.body.items;
+        const body = self.body.buffered();
         switch (target) {
-            .get_resource => |path| return try resourceFile(self.alloc.general(), server.resource_dir, path),
+            .get_resource => |path| return try self.resourceFile(server.resource_dir, path),
             .search => |query| {
-                if (extra.* == null) {
-                    const searcher = try self.alloc.arena().create(RemoteSearch);
-                    const buffers = try self.alloc.arena().create(RemoteSearch.Buffers(Ids.connection_concurrency));
-                    try searcher.initPinned(
+                if (self.extra.tag != .search) {
+                    self.resetExtra();
+                    const typed = self.extra.initUndefined(.search);
+                    errdefer self.extra.tag = .none;
+                    try typed.remote.initPinned(
                         Ids.connection_concurrency,
-                        buffers,
+                        &typed.buffers,
                         query,
                         server.spawner,
                         server.timer_service,
                         server.rate_limiter,
                         self.base_id,
                     );
-                    extra.* = searcher;
                 }
 
-                const searcher: *RemoteSearch = @ptrCast(@alignCast(extra.*));
-                const results = try searcher.poll(server.spawner, server.loop, event_id, self.base_id) orelse return null;
-                const out_body = try std.json.Stringify.valueAlloc(
-                    self.alloc.general(),
-                    results,
-                    .{},
-                );
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                const typed = self.extra.asPtr().search;
+                const results = try typed.remote.poll(server.spawner, server.loop, event_id, self.base_id) orelse return null;
+                return try self.jsonResponse(results, "application/json");
             },
             .get_image => |id| {
-                if (extra.* == null) {
-                    const url = try server.db.getImageUrl(self.alloc.general(), id) orelse return response_404;
-                    const retriever: *ImageCache.Get = try self.alloc.arena().create(ImageCache.Get);
-                    try retriever.initPinned(server.image_cache, url, self.base_id);
-                    extra.* = retriever;
+                if (self.extra.tag != .image) {
+                    const url = try server.db.getImageUrl(self.alloc.allocator(), id) orelse return response_404;
+                    self.resetExtra();
+                    const typed = self.extra.initUndefined(.image);
+                    errdefer self.extra.tag = .none;
+                    try typed.initPinned(server.image_cache, url, self.base_id);
                 }
 
-                const retriever: *ImageCache.Get = @ptrCast(@alignCast(extra.*));
-                const content = try retriever.poll(server.loop) orelse return null;
+                const typed = self.extra.asPtr().image;
+                const content = try typed.poll(server.loop) orelse return null;
 
-                return try respondWithContent(
-                    self.alloc.general(),
-                    content,
-                    "image/jpeg",
-                );
+                return try self.respondWithContent(content, "image/jpeg");
             },
-            .root => return try redirect(self.alloc.general(), "/watch_list.html"),
+            .root => return try self.redirect("/watch_list.html"),
             .get_shows => {
                 const now = try sphtud.io.clock_gettime(.REALTIME);
+
                 const shows = try server.db.getShows(server.scratch.allocator(), now);
-
-                var body_w = std.Io.Writer.Allocating.init(self.alloc.general());
-                var json_w = std.json.Stringify{
-                    .writer = &body_w.writer,
-                };
-
-                try json_w.beginObject();
-                for (shows) |show| {
-                    var id_s_buf: [64]u8 = undefined;
-                    const id_s = try std.fmt.bufPrint(&id_s_buf, "{d}", .{show.id.inner});
-                    try json_w.objectField(id_s);
-                    try json_w.write(show);
-                }
-                try json_w.endObject();
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    body_w.written(),
-                    "application/json",
-                );
+                return try self.jsonIdKeyedResponse(shows, "application/json");
             },
             .put_shows => {
                 const params = std.json.parseFromSliceLeaky(types.PutShowsRequest, server.scratch.allocator(), body, .{
@@ -372,7 +439,7 @@ pub const Connection = struct {
 
                 const now = try sphtud.io.clock_gettime(.REALTIME);
 
-                if (extra.* == null) {
+                if (self.extra.tag != .show_meta) {
                     const existing = try server.db.getShows(server.scratch.allocator(), now);
 
                     for (existing) |show| {
@@ -382,14 +449,15 @@ pub const Connection = struct {
                         }
                     }
 
-                    const retriever = try self.alloc.arena().create(tv_maze.ShowMeta);
+                    self.resetExtra();
+                    const typed = self.extra.initUndefined(.show_meta);
+                    errdefer self.extra.tag = .none;
                     const remote_id = types.TvMazeShowId{ .inner = params.remote_id };
-                    try retriever.initPinned(remote_id, server.spawner, self.base_id);
-                    extra.* = retriever;
+                    try typed.initPinned(remote_id, server.spawner, self.base_id);
                 }
 
-                const retriever: *tv_maze.ShowMeta = @ptrCast(@alignCast(extra.*));
-                const meta = try retriever.poll(server.loop, server.scratch) orelse return null;
+                const typed = self.extra.asPtr().show_meta;
+                const meta = try typed.poll(server.loop, server.scratch) orelse return null;
 
                 const show_id = try server.db.addShow(meta.show);
                 for (meta.episodes) |episode| {
@@ -400,24 +468,12 @@ pub const Connection = struct {
                 }
 
                 const show = try server.db.getShow(server.scratch.allocator(), show_id, now) orelse return response_404;
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), show, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(show, "application/json");
             },
             .get_show => |id| {
                 const now = try sphtud.io.clock_gettime(.REALTIME);
                 const show = try server.db.getShow(server.scratch.allocator(), id, now) orelse return response_404;
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), show, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(show, "application/json");
             },
             .put_show => |id| {
                 const update = std.json.parseFromSliceLeaky(types.ShowUpdate, server.scratch.allocator(), body, .{
@@ -436,13 +492,7 @@ pub const Connection = struct {
 
                 const now = try sphtud.io.clock_gettime(.REALTIME);
                 const show = try server.db.getShow(server.scratch.allocator(), id, now) orelse return response_404;
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), show, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(show, "application/json");
             },
             .delete_show => |id| {
                 try server.db.removeShow(id);
@@ -450,47 +500,11 @@ pub const Connection = struct {
             },
             .get_show_episodes => |id| {
                 const episodes = try server.db.getEpisodesForShow(server.scratch.allocator(), id);
-
-                var body_w = std.Io.Writer.Allocating.init(self.alloc.general());
-                var json_w = std.json.Stringify{
-                    .writer = &body_w.writer,
-                };
-                try json_w.beginObject();
-                for (episodes) |episode| {
-                    var id_s_buf: [64]u8 = undefined;
-                    const id_s = try std.fmt.bufPrint(&id_s_buf, "{d}", .{episode.id.inner});
-                    try json_w.objectField(id_s);
-                    try json_w.write(episode);
-                }
-                try json_w.endObject();
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    body_w.written(),
-                    "application/json",
-                );
+                return try self.jsonIdKeyedResponse(episodes, "application/json");
             },
             .get_episodes => |params| {
                 const episodes = try server.db.getEpisodesAiredBetween(server.scratch.allocator(), params.start_date, params.end_date);
-
-                var body_w = std.Io.Writer.Allocating.init(self.alloc.general());
-                var json_w = std.json.Stringify{
-                    .writer = &body_w.writer,
-                };
-                try json_w.beginObject();
-                for (episodes) |episode| {
-                    var id_s_buf: [64]u8 = undefined;
-                    const id_s = try std.fmt.bufPrint(&id_s_buf, "{d}", .{episode.id.inner});
-                    try json_w.objectField(id_s);
-                    try json_w.write(episode);
-                }
-                try json_w.endObject();
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    body_w.written(),
-                    "application/json",
-                );
+                return try self.jsonIdKeyedResponse(episodes, "application/json");
             },
             .put_episode => |id| {
                 const update = std.json.parseFromSliceLeaky(types.EpisodeUpdate, server.scratch.allocator(), body, .{
@@ -511,35 +525,11 @@ pub const Connection = struct {
                 try server.db.setEpisodeWatchStatus(id, statuses);
 
                 const episode = try server.db.getEpisode(server.scratch.allocator(), id) orelse return response_404;
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), episode, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(episode, "application/json");
             },
             .get_ratings => {
                 const ratings = try server.db.getRatings(server.scratch.allocator());
-
-                var body_w = std.Io.Writer.Allocating.init(self.alloc.general());
-                var json_w = std.json.Stringify{
-                    .writer = &body_w.writer,
-                };
-                try json_w.beginObject();
-                for (ratings) |rating| {
-                    var id_s_buf: [64]u8 = undefined;
-                    const id_s = try std.fmt.bufPrint(&id_s_buf, "{d}", .{rating.id.inner});
-                    try json_w.objectField(id_s);
-                    try json_w.write(rating);
-                }
-                try json_w.endObject();
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    body_w.written(),
-                    "application/json",
-                );
+                return try self.jsonIdKeyedResponse(ratings, "application/json");
             },
             .put_ratings => {
                 const request = std.json.parseFromSliceLeaky(types.SetRatingsRequest, server.scratch.allocator(), body, .{
@@ -548,23 +538,11 @@ pub const Connection = struct {
 
                 const id = try server.db.addRating(request.name);
                 const rating = try server.db.getRating(server.scratch.allocator(), id) orelse return response_404;
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), rating, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(rating, "application/json");
             },
             .get_rating => |id| {
                 const rating = try server.db.getRating(server.scratch.allocator(), id) orelse return response_404;
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), rating, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(rating, "application/json");
             },
             .put_rating => |id| {
                 const update = std.json.parseFromSliceLeaky(types.RatingUpdate, server.scratch.allocator(), body, .{
@@ -580,13 +558,7 @@ pub const Connection = struct {
                 });
 
                 const rating = try server.db.getRating(server.scratch.allocator(), id) orelse return response_404;
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), rating, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(rating, "application/json");
             },
             .delete_rating => |id| {
                 try server.db.deleteRating(id);
@@ -594,13 +566,7 @@ pub const Connection = struct {
             },
             .get_movies => {
                 const movies = try server.db.getMovies(server.scratch.allocator());
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), movies, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(movies, "application/json");
             },
             .put_movies => {
                 const update = std.json.parseFromSliceLeaky(struct {
@@ -609,43 +575,32 @@ pub const Connection = struct {
                     .ignore_unknown_fields = true,
                 }) catch return response_400;
 
-                if (extra.* == null) {
+                if (self.extra.tag != .remote_movie) {
                     // Create some object who's input is a wikipedia page id and who's output is a RemoteMovie
-                    const resolver = try self.alloc.arena().create(wikipedia.RemoteMovieResolver);
-                    try resolver.initPinned(
+                    self.resetExtra();
+                    const typed = self.extra.initUndefined(.remote_movie);
+                    errdefer self.extra.tag = .none;
+                    try typed.initPinned(
                         update.wikipedia_page_id,
                         server.spawner,
                         server.timer_service,
                         server.rate_limiter,
                         self.base_id,
                     );
-                    extra.* = resolver;
                 }
 
-                const resolver: *wikipedia.RemoteMovieResolver = @ptrCast(@alignCast(extra.*));
-                const remote_movie = try resolver.poll(server.spawner, server.loop, server.scratch) orelse return null;
+                const typed = self.extra.asPtr().remote_movie;
+                const remote_movie = try typed.poll(server.spawner, server.loop, server.scratch) orelse return null;
 
                 const now = try sphtud.io.clock_gettime(.REALTIME);
                 const movie_id = try server.db.addMovie(remote_movie, now);
 
                 const movie = try server.db.getMovie(server.scratch.allocator(), movie_id) orelse return response_404;
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), movie, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(movie, "application/json");
             },
             .get_movie => |id| {
                 const movie = try server.db.getMovie(server.scratch.allocator(), id) orelse return response_404;
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), movie, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(movie, "application/json");
             },
             .put_movie => |id| {
                 const update = std.json.parseFromSliceLeaky(types.MovieUpdate, server.scratch.allocator(), body, .{
@@ -667,13 +622,7 @@ pub const Connection = struct {
                 }
 
                 const movie = try server.db.getMovie(server.scratch.allocator(), id) orelse return response_404;
-                const out_body = try std.json.Stringify.valueAlloc(self.alloc.general(), movie, .{});
-
-                return try respondWithContent(
-                    self.alloc.general(),
-                    out_body,
-                    "application/json",
-                );
+                return try self.jsonResponse(movie, "application/json");
             },
             .delete_movie => |id| {
                 try server.db.deleteMovie(id);
@@ -684,14 +633,16 @@ pub const Connection = struct {
         }
     }
 
-    fn sendResponse(self: *Connection, response: *[]const u8) !void {
-        while (true) {
-            if (response.len == 0) {
-                try self.writer.interface.flush();
-                return;
-            }
-            const written = try self.writer.interface.write(response.*);
-            if (written >= response.len) response.* = &.{} else response.* = response.*[written..];
+    fn sendResponse(self: *Connection, header: *[]const u8, body: *[]const u8) !void {
+        try sendAll(&self.writer.interface, header);
+        try sendAll(&self.writer.interface, body);
+        try self.writer.interface.flush();
+    }
+
+    fn sendAll(writer: *std.Io.Writer, data: *[]const u8) !void {
+        while (data.len != 0) {
+            const written = try writer.write(data.*);
+            data.* = data.*[written..];
         }
     }
 };
@@ -863,33 +814,6 @@ fn targetAsResourcePath(buf: []u8, target: []const u8) ![:0]const u8 {
     return buf[0..stripped.len :0];
 }
 
-fn resourceFile(gpa: std.mem.Allocator, resources: c_int, target: []const u8) ![]const u8 {
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try targetAsResourcePath(&path_buf, target);
-
-    const file_fd = sphtud.io.openat(resources, path, .{}, 0) catch return response_404;
-    defer sphtud.io.close(file_fd);
-
-    const content_len = try sphtud.io.lseek(file_fd, 0, sys.SEEK.END);
-    _ = try sphtud.io.lseek(file_fd, 0, sys.SEEK.SET);
-
-    var file_reader = sphtud.io.Reader.init(file_fd, &.{});
-    var response_writer = std.Io.Writer.Allocating.init(gpa);
-    var http_writer = sphtud.http.HttpWriter.init(&response_writer.writer);
-    try http_writer.startResponse(.{
-        .status = .ok,
-        .content_length = content_len,
-        .content_type = contentTypeFromTarget(target),
-    });
-
-    try http_writer.startBody();
-    const len = try file_reader.interface.streamRemaining(&response_writer.writer);
-    try response_writer.writer.flush();
-
-    if (len != content_len) return error.InvalidLen;
-    return response_writer.written();
-}
-
 fn contentTypeFromTarget(target: []const u8) ?[]const u8 {
     if (std.mem.endsWith(u8, target, ".js")) {
         return "text/javascript";
@@ -932,49 +856,18 @@ fn wantsClose(req: sphtud.http.HttpRequestHeader) !bool {
     return false;
 }
 
-fn redirect(alloc: std.mem.Allocator, target: []const u8) ![]const u8 {
-    var allocating = std.Io.Writer.Allocating.init(alloc);
-    var w = sphtud.http.HttpWriter.init(&allocating.writer);
-    try w.startResponse(.{
-        .status = .found,
-        .content_length = 0,
-    });
-    try w.appendHeader("Location", target);
-    try w.writeBody("");
-    try allocating.writer.flush();
-
-    return allocating.written();
-}
-
-fn respondWithContent(alloc: std.mem.Allocator, content: []const u8, content_type: []const u8) ![]const u8 {
-    var response_w = std.Io.Writer.Allocating.init(alloc);
-    var httpw = sphtud.http.HttpWriter.init(&response_w.writer);
-    try httpw.startResponse(.{
-        .status = .ok,
-        .content_length = content.len,
-        .content_type = content_type,
-    });
-    try httpw.writeBody(content);
-
-    return response_w.written();
-}
-
-const response_200 =
-    "HTTP/1.1 200 OK\r\n" ++
+const response_200: Connection.Response = .{ .header = "HTTP/1.1 200 OK\r\n" ++
     "Content-Length: 0\r\n" ++
-    "\r\n";
+    "\r\n" };
 
-const response_404 =
-    "HTTP/1.1 404 Not Found\r\n" ++
+const response_404: Connection.Response = .{ .header = "HTTP/1.1 404 Not Found\r\n" ++
     "Content-Length: 0\r\n" ++
-    "\r\n";
+    "\r\n" };
 
-const response_400 =
-    "HTTP/1.1 400 Bad Request\r\n" ++
+const response_400: Connection.Response = .{ .header = "HTTP/1.1 400 Bad Request\r\n" ++
     "Content-Length: 0\r\n" ++
-    "\r\n";
+    "\r\n" };
 
-const response_500 =
-    "HTTP/1.1 500 Internal Server Error\r\n" ++
+const response_500: Connection.Response = .{ .header = "HTTP/1.1 500 Internal Server Error\r\n" ++
     "Content-Length: 0\r\n" ++
-    "\r\n";
+    "\r\n" };
