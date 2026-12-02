@@ -66,14 +66,14 @@ const ApiEpisode = struct {
     number: i64,
     airdate: []const u8,
 
-    fn toRemote(self: ApiEpisode) RemoteEpisode {
+    fn toRemote(self: ApiEpisode, alloc: std.mem.Allocator) !RemoteEpisode {
         const airdate: ?types.Date = if (sphtud.datetime.Date.parse(self.airdate)) |d|
             .{ .inner = d }
         else |_|
             null;
 
         return .{
-            .name = self.name,
+            .name = try alloc.dupe(u8, self.name),
             .season = self.season,
             .episode = self.number,
             .airdate = airdate,
@@ -164,7 +164,10 @@ pub const Episodes = struct {
         try self.state.wait.fetcher.initPinned(
             alloc,
             try .parse(episodes_url),
-            .{},
+            // Episodes response can be like 5M+ of highly compressible json.
+            // Our response buffer is duplicated pretty heavily (it makes it
+            // into our connection pool), so it's worth gzipping
+            .{ .accept_encoding = "gzip" },
             spawner,
             service_id,
         );
@@ -177,11 +180,11 @@ pub const Episodes = struct {
         }
     }
 
-    pub fn poll(self: *Episodes, loop: *sphtud.io.Loop) !?[]const RemoteEpisode {
+    pub fn poll(self: *Episodes, loop: *sphtud.io.Loop, scratch: sphtud.alloc.LinearAllocator) !?[]const RemoteEpisode {
         switch (self.state) {
             .wait => |*w| {
                 const body = try w.fetcher.poll(loop, w.service_id) orelse return null;
-                const result = try parseEpisodes(w.fetcher.alloc, body);
+                const result = try parseEpisodes(scratch, w.fetcher.alloc, body);
                 w.fetcher.deinit();
                 self.state = .{ .finished = result };
                 return self.state.finished;
@@ -234,14 +237,14 @@ pub const ShowMeta = struct {
         try self.episodes.initPinned(alloc, remote_id, spawner, service_id);
     }
 
-    pub fn poll(self: *ShowMeta, loop: *sphtud.io.Loop) !?Result {
+    pub fn poll(self: *ShowMeta, loop: *sphtud.io.Loop, scratch: sphtud.alloc.LinearAllocator) !?Result {
         switch (self.state) {
             .finished => |res| return res,
             .wait => {},
         }
 
         const show_response_opt = try self.show.poll(loop, self.service_id);
-        const episodes_response_opt = try self.episodes.poll(loop);
+        const episodes_response_opt = try self.episodes.poll(loop, scratch);
 
         const show_response = show_response_opt orelse return null;
         const episodes_response = episodes_response_opt orelse return null;
@@ -272,14 +275,22 @@ pub const ShowMeta = struct {
     }
 };
 
-fn parseEpisodes(alloc: std.mem.Allocator, body: []const u8) ![]const RemoteEpisode {
-    const items = try std.json.parseFromSliceLeaky([]const ApiEpisode, alloc, body, .{
+fn parseEpisodes(scratch: sphtud.alloc.LinearAllocator, alloc: std.mem.Allocator, gzipped_body: []const u8) ![]const RemoteEpisode {
+    const cp = scratch.checkpoint();
+    defer scratch.restore(cp);
+
+    var compressed_reader = std.Io.Reader.fixed(gzipped_body);
+    var window_buf: [std.compress.flate.max_window_len]u8 = undefined;
+    var decompress = std.compress.flate.Decompress.init(&compressed_reader, .gzip, &window_buf);
+
+    var json_reader = std.json.Reader.init(scratch.allocator(), &decompress.reader);
+    const items = try std.json.parseFromTokenSourceLeaky([]const ApiEpisode, scratch.allocator(), &json_reader, .{
         .ignore_unknown_fields = true,
     });
 
     const out = try alloc.alloc(RemoteEpisode, items.len);
     for (items, out) |item, *dst| {
-        dst.* = item.toRemote();
+        dst.* = try item.toRemote(alloc);
     }
     return out;
 }
@@ -346,4 +357,23 @@ test "episodes deserialization" {
             .ignore_unknown_fields = true,
         });
     }
+}
+
+test "parseEpisodes decompresses a real gzip response" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var scratch_buf: [128 * 1024]u8 = undefined;
+    var scratch_buf_alloc = sphtud.alloc.BufAllocator.init(&scratch_buf);
+    const scratch = scratch_buf_alloc.linear();
+
+    const gzipped_body = @embedFile("res/tv_maze/episodes_result.json.gz");
+    const episodes = try parseEpisodes(scratch, alloc, gzipped_body);
+
+    try testing.expectEqual(38, episodes.len);
+    try testing.expectEqualStrings("Pilot", episodes[0].name);
+    try testing.expectEqual(1, episodes[0].season);
+    try testing.expectEqual(1, episodes[0].episode);
+    try testing.expectEqual(sphtud.datetime.Date{ .year = 2013, .month = .jan, .day = 11 }, episodes[0].airdate.?.inner);
 }

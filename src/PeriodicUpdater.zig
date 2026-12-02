@@ -106,7 +106,7 @@ pub fn poll(self: *PeriodicUpdater, loop: *sphtud.io.Loop, id: usize) !void {
 
     const show_id = u.in_flight_show[idx];
 
-    const episodes_opt = u.in_flight[idx].poll(loop) catch |e| blk: {
+    const episodes_opt = u.in_flight[idx].poll(loop, self.scratch) catch |e| blk: {
         std.log.err("Failed to fetch episodes for show {d}: {t}", .{ show_id.inner, e });
         break :blk &.{};
     };

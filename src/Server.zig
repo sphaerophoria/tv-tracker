@@ -388,7 +388,7 @@ pub const Connection = struct {
                 }
 
                 const retriever: *tv_maze.ShowMeta = @ptrCast(@alignCast(extra.*));
-                const meta = try retriever.poll(server.loop) orelse return null;
+                const meta = try retriever.poll(server.loop, server.scratch) orelse return null;
 
                 const show_id = try server.db.addShow(meta.show);
                 for (meta.episodes) |episode| {
