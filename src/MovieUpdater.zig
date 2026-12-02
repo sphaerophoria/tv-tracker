@@ -8,14 +8,27 @@ const MovieUpdater = @This();
 
 pub const concurrency = 8;
 
-alloc: *sphtud.alloc.Sphalloc,
+// Allocations needed for one iteration of updates.
+alloc_buf: [512 * 1024]u8,
+alloc: sphtud.alloc.BufAllocator,
+
+// IMDB ids are like 15 chars, a movie title is probably under like 300, a few
+// bytes for quotes, separators, etc. Call it 325
+// 5x safety factor for if we're stupid, round up to a power of 2. Call it 2K
+// per item
+sparql_response_buf: [2048 * max_batch]u8,
+
 db: *Db,
 spawner: *sphtud.io.tls.Spawner,
 timer_service: *sphtud.io.TimerService,
 rate_limiter: *sphtud.util.RateLimiter,
 scratch: sphtud.alloc.LinearAllocator,
 base_id: usize,
-query_pages_response_buf: [256 * 1024]u8 = undefined,
+
+running: [concurrency]wikipedia.RemoteMovieResolver,
+running_jobs: [concurrency]Job,
+complete: std.StaticBitSet(concurrency),
+
 state: union(enum) {
     idle,
     query_pages: struct {
@@ -28,10 +41,6 @@ state: union(enum) {
 const ResolveState = struct {
     queue: []const Job,
     queue_idx: usize,
-    running: []wikipedia.RemoteMovieResolver,
-    running_jobs: []Job,
-    sub_allocs: []*sphtud.alloc.Sphalloc,
-    complete: std.DynamicBitSet,
 
     fn pop(self: *ResolveState) ?Job {
         if (self.queue_idx >= self.queue.len) return null;
@@ -39,41 +48,8 @@ const ResolveState = struct {
         return self.queue[self.queue_idx];
     }
 
-    fn setComplete(self: *ResolveState, idx: usize) void {
-        self.complete.set(idx);
-    }
-
-    fn clearComplete(self: *ResolveState, idx: usize) void {
-        self.complete.unset(idx);
-    }
-
-    fn isComplete(self: *const ResolveState, idx: usize) bool {
-        return self.complete.isSet(idx);
-    }
-
-    fn queueNextJob(self: *ResolveState, parent: *MovieUpdater, idx: usize) void {
-        std.debug.assert(self.isComplete(idx));
-
-        while (self.pop()) |job| {
-            std.log.info("Retrieving movie info for {s}", .{job.title});
-            self.running_jobs[idx] = job;
-            self.running[idx].initTitlePinned(
-                job.title,
-                parent.spawner,
-                parent.timer_service,
-                parent.rate_limiter,
-                parent.base_id + idx,
-            ) catch |e| {
-                std.log.err("Failed to start fetch for {s}: {t}", .{ job.title, e });
-                continue;
-            };
-            self.clearComplete(idx);
-            return;
-        }
-    }
-
-    fn isDone(self: *const ResolveState) bool {
-        return self.complete.count() == self.complete.capacity() and self.queue_idx >= self.queue.len;
+    fn isDone(self: *const ResolveState, parent: *const MovieUpdater) bool {
+        return parent.complete.count() == concurrency and self.queue_idx >= self.queue.len;
     }
 };
 
@@ -83,16 +59,20 @@ const Job = struct {
     title: []const u8,
 };
 
-pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, db: *Db, spawner: *sphtud.io.tls.Spawner, timer_service: *sphtud.io.TimerService, rate_limiter: *sphtud.util.RateLimiter, scratch: sphtud.alloc.LinearAllocator, base_id: usize) !MovieUpdater {
-    const alloc = try parent_alloc.makeSubAlloc("movie_updater");
-    return .{
-        .alloc = alloc,
+pub fn initPinned(self: *MovieUpdater, db: *Db, spawner: *sphtud.io.tls.Spawner, timer_service: *sphtud.io.TimerService, rate_limiter: *sphtud.util.RateLimiter, scratch: sphtud.alloc.LinearAllocator, base_id: usize) void {
+    self.* = .{
+        .alloc_buf = undefined,
+        .alloc = .init(&self.alloc_buf),
+        .sparql_response_buf = undefined,
         .db = db,
         .spawner = spawner,
         .timer_service = timer_service,
         .rate_limiter = rate_limiter,
         .scratch = scratch,
         .base_id = base_id,
+        .running = undefined,
+        .running_jobs = undefined,
+        .complete = .initFull(),
         .state = .idle,
     };
 }
@@ -104,26 +84,31 @@ pub fn trigger(self: *MovieUpdater) !void {
         .query_pages, .resolve => return,
     }
 
-    const gpa = self.alloc.general();
-    const movies = try self.db.getMovies(gpa);
+    const alloc = self.alloc.allocator();
+    const movies = try self.db.getMovies(alloc);
     const to_update = try selectMoviesToUpdate(movies);
 
     if (to_update.len == 0) {
-        try self.alloc.reset();
+        self.alloc.reset();
         return;
     }
 
-    var writer = std.Io.Writer.Allocating.init(gpa);
-    try writer.writer.writeAll(
+    // Fixed boilerplate below is under 300 bytes; imdb ids are ~10 chars
+    // (e.g. "tt1234567"). Even with a generous safety factor and up to
+    // `max_batch` movies, this is far more than enough, and it never needs
+    // to outlive this function, so a stack buffer is fine.
+    var query_buf: [1024]u8 = undefined;
+    var query_writer = std.Io.Writer.fixed(&query_buf);
+    try query_writer.writeAll(
         "SELECT ?imdbId ?wikiTitle WHERE {" ++
             " VALUES ?imdbId {",
     );
 
     for (to_update) |movie| {
-        try writer.writer.print(" \"{s}\"", .{movie.imdb_id});
+        try query_writer.print(" \"{s}\"", .{movie.imdb_id});
     }
 
-    try writer.writer.writeAll(
+    try query_writer.writeAll(
         " }" ++
             " ?movie p:P345 ?stmt ." ++
             " ?stmt ps:P345 ?imdbId ." ++
@@ -133,22 +118,36 @@ pub fn trigger(self: *MovieUpdater) !void {
             " SERVICE wikibase:label { bd:serviceParam wikibase:language \"en\". }" ++
             " }",
     );
+    const query = query_writer.buffered();
 
-    var uri_query = std.Io.Writer.Allocating.init(gpa);
-    try uri_query.writer.writeAll("query=");
-    try sphtud.http.urlencode(writer.written(), &uri_query.writer);
+    var discarding = std.Io.Writer.Discarding.init(&.{});
+    try sphtud.http.urlencode(query, &discarding.writer);
+
+    const uri_query_buf = try alloc.alloc(u8, "query=".len + discarding.count);
+    var uri_query_writer = std.Io.Writer.fixed(uri_query_buf);
+    try uri_query_writer.writeAll("query=");
+    try sphtud.http.urlencode(query, &uri_query_writer);
 
     const uri = std.Uri{
         .scheme = "https",
         .host = .{ .raw = "query.wikidata.org" },
         .path = .{ .percent_encoded = "/sparql" },
-        .query = .{ .percent_encoded = uri_query.written() },
+        .query = .{ .percent_encoded = uri_query_writer.buffered() },
     };
 
     self.state = .{ .query_pages = .{ .req = undefined, .movies = to_update } };
+
     // Wikidata only honors `format=json` on the query param; CSV/TSV
     // require asking via the `Accept` header instead.
-    try self.state.query_pages.req.initPinned(&self.query_pages_response_buf, uri, .{ .accept = "text/tab-separated-values" }, self.spawner, self.timer_service, self.rate_limiter, self.base_id);
+    try self.state.query_pages.req.initPinned(
+        &self.sparql_response_buf,
+        uri,
+        .{ .accept = "text/tab-separated-values" },
+        self.spawner,
+        self.timer_service,
+        self.rate_limiter,
+        self.base_id,
+    );
 }
 
 pub fn poll(self: *MovieUpdater, loop: *sphtud.io.Loop, id: usize) !void {
@@ -158,64 +157,55 @@ pub fn poll(self: *MovieUpdater, loop: *sphtud.io.Loop, id: usize) !void {
             const result = qp.req.poll(loop, id) catch |e| {
                 std.log.err("Failed to update movies\nFailed to make page query list: {t}", .{e});
                 qp.req.deinit();
-                try self.alloc.reset();
+                self.alloc.reset();
                 self.state = .idle;
                 return;
             } orelse return;
 
-            const gpa = self.alloc.general();
-            const jobs = try makeJobQueue(gpa, result, qp.movies);
+            const alloc = self.alloc.allocator();
+            const jobs = try makeJobQueue(alloc, result, qp.movies);
 
             qp.req.deinit();
 
-            const sub_allocs = try gpa.alloc(*sphtud.alloc.Sphalloc, concurrency);
-            inline for (0..concurrency) |i| {
-                sub_allocs[i] = try self.alloc.makeSubAlloc(std.fmt.comptimePrint("resolver_{d}", .{i}));
-            }
-
+            self.complete = .initFull();
             self.state = .{ .resolve = .{
                 .queue = jobs,
                 .queue_idx = 0,
-                .running = try gpa.alloc(wikipedia.RemoteMovieResolver, concurrency),
-                .running_jobs = try gpa.alloc(Job, concurrency),
-                .sub_allocs = sub_allocs,
-                .complete = try .initFull(gpa, concurrency),
             } };
 
             const rs = &self.state.resolve;
-            for (0..rs.running.len) |i| {
-                rs.queueNextJob(self, i);
+            for (0..concurrency) |i| {
+                self.queueNextJob(rs, i);
             }
         },
         .resolve => |*rs| {
             const idx = id - self.base_id;
-            if (rs.isComplete(idx)) return;
+            if (self.complete.isSet(idx)) return;
 
-            if (rs.running[idx].poll(self.spawner, loop, self.scratch)) |res_opt| blk: {
+            if (self.running[idx].poll(self.spawner, loop, self.scratch)) |res_opt| blk: {
                 const res = res_opt orelse return;
-                if (!std.mem.eql(u8, res.imdb_id, rs.running_jobs[idx].imdb_id)) {
-                    std.log.err("Parsed imdb id {s} does not match expected {s} for {s}", .{ res.imdb_id, rs.running_jobs[idx].imdb_id, rs.running_jobs[idx].title });
+                if (!std.mem.eql(u8, res.imdb_id, self.running_jobs[idx].imdb_id)) {
+                    std.log.err("Parsed imdb id {s} does not match expected {s} for {s}", .{ res.imdb_id, self.running_jobs[idx].imdb_id, self.running_jobs[idx].title });
                     break :blk;
                 }
                 const now = try sphtud.io.clock_gettime(.REALTIME);
                 _ = self.db.addMovie(res, now) catch |e| {
-                    std.log.err("Failed to save movie {s}: {}", .{ rs.running_jobs[idx].title, e });
+                    std.log.err("Failed to save movie {s}: {}", .{ self.running_jobs[idx].title, e });
                 };
             } else |e| {
-                std.log.err("Failed to resolve movie {s}: {}", .{ rs.running_jobs[idx].title, e });
+                std.log.err("Failed to resolve movie {s}: {}", .{ self.running_jobs[idx].title, e });
                 if (@errorReturnTrace()) |st| {
                     std.debug.dumpErrorReturnTrace(st);
                 }
             }
 
-            rs.running[idx].deinit();
-            try rs.sub_allocs[idx].reset();
-            rs.setComplete(idx);
-            rs.queueNextJob(self, idx);
+            self.running[idx].deinit();
+            self.complete.set(idx);
+            self.queueNextJob(rs, idx);
 
-            if (rs.isDone()) {
+            if (rs.isDone(self)) {
                 std.log.info("Finished movie DB update", .{});
-                try self.alloc.reset();
+                self.alloc.reset();
                 self.state = .idle;
             }
         },
@@ -333,6 +323,11 @@ fn makeJobQueue(alloc: std.mem.Allocator, response: []const u8, movies: []const 
     return ret.items;
 }
 
+// A couple good reasons to limit number of movies we can update at once
+// 1. We don't want to spam wikipedia
+// 2. This lets us predict memory usage a lot better
+const max_batch = 10;
+
 fn selectMoviesToUpdate(movies: []types.Movie) ![]types.Movie {
     var split_idx: usize = 0;
 
@@ -362,13 +357,13 @@ fn selectMoviesToUpdate(movies: []types.Movie) ![]types.Movie {
         }
     }.f);
 
-    const iter_start = @min(split_idx, 10);
-    for (iter_start..10) |_| {
+    const iter_start = @min(split_idx, max_batch);
+    for (iter_start..max_batch) |_| {
         if (split_idx >= movies.len) break;
         split_idx += 1;
     }
 
-    return movies[0..split_idx];
+    return movies[0..@min(split_idx, max_batch)];
 }
 
 test "TsvRows parses a real wikidata response" {

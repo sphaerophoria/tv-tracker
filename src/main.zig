@@ -167,7 +167,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var tv_updater = try PeriodicUpdater.init(&alloc, &db, &io.tls_spawner, scratch, ids.tv_updater.start);
     if (args.poll_indexers) try tv_updater.trigger();
 
-    var movie_updater = try MovieUpdater.init(&alloc, &db, &io.tls_spawner, &io.timer_service, &wikipedia_rate_limiter, scratch, ids.movie_updater.start);
+    const movie_updater = try alloc.arena().create(MovieUpdater);
+    movie_updater.initPinned(&db, &io.tls_spawner, &io.timer_service, &wikipedia_rate_limiter, scratch, ids.movie_updater.start);
     if (args.poll_indexers) try movie_updater.trigger();
 
     const timer = try sphtud.io.timerfd_create(.BOOTTIME);
