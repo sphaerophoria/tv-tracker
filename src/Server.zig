@@ -9,7 +9,7 @@ const wikipedia = @import("wikipedia.zig");
 const RemoteSearch = @import("RemoteSearch.zig");
 
 alloc: *sphtud.alloc.Sphalloc,
-pool: sphtud.util.ObjectPool(Connection, usize),
+pool: sphtud.util.ObjectPoolSegmented(Connection, usize),
 loop: *sphtud.io.Loop,
 db: *Db,
 image_cache: *ImageCache,

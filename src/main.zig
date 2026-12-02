@@ -140,7 +140,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try alloc.initPinned(tpa.allocator(), "root");
 
     var io: sphtud.io.Runtime = undefined;
-    try io.initPinned(try alloc.makeSubAlloc("io"), ids.runtime);
+    try io.initPinned(alloc.arena(), ids.runtime);
 
     const args = Args.parse(init.args);
 
