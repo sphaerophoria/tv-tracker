@@ -80,7 +80,7 @@ pub fn deinit(self: *@This()) void {
     self.wikidata.deinit();
 }
 
-pub fn poll(self: *@This(), spawner: *sphtud.io.tls.Spawner, loop: *sphtud.io.Loop) !?types.RemoteMovie {
+pub fn poll(self: *@This(), spawner: *sphtud.io.tls.Spawner, loop: *sphtud.io.Loop, scratch: sphtud.alloc.LinearAllocator) !?types.RemoteMovie {
     const page_opt = try self.page.poll(loop, self.service_id);
     var wikidata_opt = try self.wikidata.poll(loop, self.service_id);
 
@@ -109,6 +109,8 @@ pub fn poll(self: *@This(), spawner: *sphtud.io.tls.Spawner, loop: *sphtud.io.Lo
 
     switch (self.page_state) {
         .wait => blk: {
+            const source = page_opt orelse break :blk;
+
             const Parse = struct {
                 query: struct {
                     pages: []const struct {
@@ -124,16 +126,26 @@ pub fn poll(self: *@This(), spawner: *sphtud.io.tls.Spawner, loop: *sphtud.io.Lo
                 },
             };
 
-            const parsed = try std.json.parseFromSliceLeaky(Parse, self.alloc, page_opt orelse break :blk, .{ .ignore_unknown_fields = true });
+            const cp = scratch.checkpoint();
+            defer scratch.restore(cp);
+
+            const parsed = try std.json.parseFromSliceLeaky(Parse, scratch.allocator(), source, .{ .ignore_unknown_fields = true });
 
             if (parsed.query.pages.len == 0) return error.InvalidResposne;
 
             const title = parsed.query.pages[0].title;
             if (parsed.query.pages[0].revisions.len == 0) return error.InvalidResponse;
 
-            const source = parsed.query.pages[0].revisions[0].slots.main.content;
-            self.info = try util.parseInfoboxFilm(title, source);
-            self.imdb_id = try util.parseImdbId(title, source);
+            const wikitext = parsed.query.pages[0].revisions[0].slots.main.content;
+            const info = try util.parseInfoboxFilm(title, wikitext);
+            const imdb_ref = try util.parseImdbId(title, wikitext);
+
+            self.info = .{
+                .title = try self.alloc.dupe(u8, info.title),
+                .released = info.released,
+                .poster_filename = try self.alloc.dupe(u8, info.poster_filename),
+            };
+            self.imdb_id = try util.dupeImdbRef(self.alloc, imdb_ref);
 
             self.page.deinit();
             try self.page.initPinned(

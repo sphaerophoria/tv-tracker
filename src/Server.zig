@@ -623,7 +623,7 @@ pub const Connection = struct {
                 }
 
                 const resolver: *wikipedia.RemoteMovieResolver = @ptrCast(@alignCast(extra.*));
-                const remote_movie = try resolver.poll(server.spawner, server.loop) orelse return null;
+                const remote_movie = try resolver.poll(server.spawner, server.loop, server.scratch) orelse return null;
 
                 const now = try sphtud.io.clock_gettime(.REALTIME);
                 const movie_id = try server.db.addMovie(remote_movie, now);

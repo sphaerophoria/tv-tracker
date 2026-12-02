@@ -11,6 +11,17 @@ pub const ImdbRef = union(enum) {
     direct_no_prefix: []const u8,
 };
 
+// `parseImdbId`'s result borrows from the page source it was parsed out of;
+// call this to copy it out before that source goes away.
+pub fn dupeImdbRef(alloc: std.mem.Allocator, ref: ImdbRef) !ImdbRef {
+    return switch (ref) {
+        .wikidata_name => |s| .{ .wikidata_name = try alloc.dupe(u8, s) },
+        .wikidata_id => |s| .{ .wikidata_id = try alloc.dupe(u8, s) },
+        .direct => |s| .{ .direct = try alloc.dupe(u8, s) },
+        .direct_no_prefix => |s| .{ .direct_no_prefix = try alloc.dupe(u8, s) },
+    };
+}
+
 pub const InfoboxFilm = struct {
     title: []const u8,
     released: sphtud.datetime.Date,

@@ -13,6 +13,7 @@ db: *Db,
 spawner: *sphtud.io.tls.Spawner,
 timer_service: *sphtud.io.TimerService,
 rate_limiter: *sphtud.util.RateLimiter,
+scratch: sphtud.alloc.LinearAllocator,
 base_id: usize,
 state: union(enum) {
     idle,
@@ -82,7 +83,7 @@ const Job = struct {
     title: []const u8,
 };
 
-pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, db: *Db, spawner: *sphtud.io.tls.Spawner, timer_service: *sphtud.io.TimerService, rate_limiter: *sphtud.util.RateLimiter, base_id: usize) !MovieUpdater {
+pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, db: *Db, spawner: *sphtud.io.tls.Spawner, timer_service: *sphtud.io.TimerService, rate_limiter: *sphtud.util.RateLimiter, scratch: sphtud.alloc.LinearAllocator, base_id: usize) !MovieUpdater {
     const alloc = try parent_alloc.makeSubAlloc("movie_updater");
     return .{
         .alloc = alloc,
@@ -90,6 +91,7 @@ pub fn init(parent_alloc: *sphtud.alloc.Sphalloc, db: *Db, spawner: *sphtud.io.t
         .spawner = spawner,
         .timer_service = timer_service,
         .rate_limiter = rate_limiter,
+        .scratch = scratch,
         .base_id = base_id,
         .state = .idle,
     };
@@ -189,7 +191,7 @@ pub fn poll(self: *MovieUpdater, loop: *sphtud.io.Loop, id: usize) !void {
             const idx = id - self.base_id;
             if (rs.isComplete(idx)) return;
 
-            if (rs.running[idx].poll(self.spawner, loop)) |res_opt| blk: {
+            if (rs.running[idx].poll(self.spawner, loop, self.scratch)) |res_opt| blk: {
                 const res = res_opt orelse return;
                 if (!std.mem.eql(u8, res.imdb_id, rs.running_jobs[idx].imdb_id)) {
                     std.log.err("Parsed imdb id {s} does not match expected {s} for {s}", .{ res.imdb_id, rs.running_jobs[idx].imdb_id, rs.running_jobs[idx].title });
