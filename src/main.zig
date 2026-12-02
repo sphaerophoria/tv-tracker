@@ -164,7 +164,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var server = try Server.init(&alloc, scratch, args.port, resources, &db, &image_cache, &io.tls_spawner, &io.timer_service, &wikipedia_rate_limiter, &io.loop, ids.server);
     defer server.deinit();
 
-    var tv_updater = try PeriodicUpdater.init(&alloc, &db, &io.tls_spawner, scratch, ids.tv_updater.start);
+    const tv_updater = try alloc.arena().create(PeriodicUpdater);
+    tv_updater.initPinned(&db, &io.tls_spawner, scratch, ids.tv_updater.start);
     if (args.poll_indexers) try tv_updater.trigger();
 
     const movie_updater = try alloc.arena().create(MovieUpdater);
