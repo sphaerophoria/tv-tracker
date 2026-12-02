@@ -148,7 +148,6 @@ fn startFetch(self: *PeriodicUpdater, u: *Updating, job: Job, idx: usize) !void 
     std.log.info("Fetching info for show {d} ({s})", .{ job.id.inner, job.name });
 
     try u.in_flight[idx].initPinned(
-        self.alloc.general(),
         job.remote_id,
         self.spawner,
         self.base_id + idx,

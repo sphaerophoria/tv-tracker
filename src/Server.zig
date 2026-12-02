@@ -383,7 +383,7 @@ pub const Connection = struct {
 
                     const retriever = try self.alloc.arena().create(tv_maze.ShowMeta);
                     const remote_id = types.TvMazeShowId{ .inner = params.remote_id };
-                    try retriever.initPinned(self.alloc.general(), remote_id, server.spawner, self.base_id);
+                    try retriever.initPinned(remote_id, server.spawner, self.base_id);
                     extra.* = retriever;
                 }
 

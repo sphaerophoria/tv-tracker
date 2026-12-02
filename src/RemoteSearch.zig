@@ -50,7 +50,6 @@ pub fn initPinned(
     const movie_concurrency = concurrency - 1;
 
     try self.tv.initPinned(
-        alloc,
         query_percent_encoded,
         spawner,
         Ids.shows(base_id),
