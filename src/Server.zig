@@ -131,8 +131,8 @@ fn tryAccept(self: *Server, comptime ids: Ids) !void {
     // time to satisfy safety checks would be wasted work.
     @setRuntimeSafety(false);
     conn.val.* = .{
-        .alloc_buf = undefined,
-        .alloc = .init(&conn.val.alloc_buf),
+        .per_request_bufs = undefined,
+        .alloc = .init(&conn.val.per_request_bufs.alloc_buf),
         .extra = .{ .tag = .none, .storage = undefined },
         .fd = conn_fd,
         .reader_buf = undefined,
@@ -140,10 +140,7 @@ fn tryAccept(self: *Server, comptime ids: Ids) !void {
         .reader = .init(conn_fd, &conn.val.reader_buf),
         .http_reader = .init(&conn.val.reader.interface),
         .writer = .init(conn_fd, &conn.val.writer_buf),
-        .body_buf = undefined,
-        .body = std.Io.Writer.fixed(&conn.val.body_buf),
-        .response_header_buf = undefined,
-        .response_body_buf = undefined,
+        .body = std.Io.Writer.fixed(&conn.val.per_request_bufs.body_buf),
         .state = .recv_head,
         .base_id = ids.connection.start + conn.handle * Ids.connection_concurrency,
     };
@@ -163,7 +160,22 @@ pub const Connection = struct {
         remote_movie: wikipedia.RemoteMovieResolver,
     });
 
-    alloc_buf: [32 * 1024]u8,
+    // Group these together so that they're contiguous and can be decommitted
+    // together
+    per_request_bufs: struct {
+        alloc_buf: [32 * 1024]u8,
+
+        body_buf: [4 * 1024 * 1024]u8,
+
+        // Status line plus Content-Length/Content-Type/Location headers
+        // never come close to filling this; sized generously like the other
+        // per-connection buffers since it's reserved virtual address space,
+        // not committed memory.
+        response_header_buf: [4096]u8,
+        // Maximum body size, excluding image responses as those are
+        // buffered by the image cache
+        response_body_buf: [256 * 1024]u8,
+    },
     // Reset at the end of every response
     alloc: sphtud.alloc.BufAllocator,
 
@@ -177,17 +189,7 @@ pub const Connection = struct {
     http_reader: sphtud.http.HttpRequestReader,
     base_id: usize,
 
-    body_buf: [4 * 1024 * 1024]u8,
     body: std.Io.Writer,
-
-    // Status line plus Content-Length/Content-Type/Location headers never
-    // come close to filling this; sized generously like the other
-    // per-connection buffers since it's reserved virtual address space, not
-    // committed memory.
-    response_header_buf: [4096]u8,
-    // Maximum body size, excluding image responses as those are buffered by
-    // the image cache
-    response_body_buf: [256 * 1024]u8,
 
     state: union(enum) {
         recv_head,
@@ -233,6 +235,9 @@ pub const Connection = struct {
             .remote_movie => |v| v.deinit(),
         }
         self.extra.tag = .none;
+        sphtud.alloc.decommit(&self.extra.storage) catch |e| {
+            std.log.err("Failed to decommit extra storage: {t}", .{e});
+        };
     }
 
     const PollRes = enum {
@@ -305,7 +310,10 @@ pub const Connection = struct {
 
                 self.resetExtra();
                 self.alloc.reset();
-                self.body = std.Io.Writer.fixed(&self.body_buf);
+                self.body = std.Io.Writer.fixed(&self.per_request_bufs.body_buf);
+                sphtud.alloc.decommit(std.mem.asBytes(&self.per_request_bufs)) catch |e| {
+                    std.log.err("Failed to decommit per-request buffers: {t}", .{e});
+                };
                 self.state = .recv_head;
                 continue :sw self.state;
             },
@@ -318,14 +326,14 @@ pub const Connection = struct {
     };
 
     fn jsonResponse(self: *Connection, value: anytype, content_type: []const u8) !Response {
-        var body_w = std.Io.Writer.fixed(&self.response_body_buf);
+        var body_w = std.Io.Writer.fixed(&self.per_request_bufs.response_body_buf);
         var json_w = std.json.Stringify{ .writer = &body_w };
         try json_w.write(value);
         return self.respondWithContent(body_w.buffered(), content_type);
     }
 
     fn jsonIdKeyedResponse(self: *Connection, items: anytype, content_type: []const u8) !Response {
-        var body_w = std.Io.Writer.fixed(&self.response_body_buf);
+        var body_w = std.Io.Writer.fixed(&self.per_request_bufs.response_body_buf);
         var json_w = std.json.Stringify{ .writer = &body_w };
 
         try json_w.beginObject();
@@ -341,7 +349,7 @@ pub const Connection = struct {
     }
 
     fn respondWithContent(self: *Connection, content: []const u8, content_type: ?[]const u8) !Response {
-        var header_w = std.Io.Writer.fixed(&self.response_header_buf);
+        var header_w = std.Io.Writer.fixed(&self.per_request_bufs.response_header_buf);
         var httpw = sphtud.http.HttpWriter.init(&header_w);
         try httpw.startResponse(.{
             .status = .ok,
@@ -362,17 +370,17 @@ pub const Connection = struct {
 
         const content_len = try sphtud.io.lseek(file_fd, 0, sys.SEEK.END);
         _ = try sphtud.io.lseek(file_fd, 0, sys.SEEK.SET);
-        if (content_len > self.response_body_buf.len) return error.ResourceTooLarge;
+        if (content_len > self.per_request_bufs.response_body_buf.len) return error.ResourceTooLarge;
 
         var file_reader = sphtud.io.Reader.init(file_fd, &.{});
-        const content = self.response_body_buf[0..content_len];
+        const content = self.per_request_bufs.response_body_buf[0..content_len];
         try file_reader.interface.readSliceAll(content);
 
         return self.respondWithContent(content, contentTypeFromTarget(target));
     }
 
     fn redirect(self: *Connection, target: []const u8) !Response {
-        var header_w = std.Io.Writer.fixed(&self.response_header_buf);
+        var header_w = std.Io.Writer.fixed(&self.per_request_bufs.response_header_buf);
         var w = sphtud.http.HttpWriter.init(&header_w);
         try w.startResponse(.{
             .status = .found,
